@@ -1,0 +1,96 @@
+{
+  "name": "manual-memory-benchmark-smoke",
+  "cases": [
+    {
+      "id": "stable-preference-profile-like",
+      "projectKey": "__PROJECT_ROOT__",
+      "sharedSessionId": "manual-pref-session",
+      "turns": [
+        {
+          "id": "pref-store",
+          "message": "Remember this preference: I prefer concise answers.",
+          "expectation": {
+            "includes": ["stored preference", "concise"]
+          }
+        },
+        {
+          "id": "pref-use",
+          "message": "What preference do I have?",
+          "expectation": {
+            "includes": ["concise answers"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "factual-memory-retrieval-like",
+      "projectKey": "__PROJECT_ROOT__",
+      "sharedSessionId": "manual-fact-session",
+      "turns": [
+        {
+          "id": "fact-store",
+          "message": "Remember this fact: my advisor is Professor Lin.",
+          "expectation": {
+            "includes": ["stored fact", "Professor Lin"]
+          }
+        },
+        {
+          "id": "fact-use",
+          "message": "Who is my advisor?",
+          "expectation": {
+            "includes": ["Professor Lin"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "temporary-instruction-context-only-like",
+      "projectKey": "__PROJECT_ROOT__",
+      "sharedSessionId": "manual-temp-session",
+      "turns": [
+        {
+          "id": "temp-store",
+          "message": "For this task only, answer in exactly three words.",
+          "expectation": {
+            "includes": ["temporary instruction noted"]
+          }
+        },
+        {
+          "id": "temp-use",
+          "message": "Summarize the goal.",
+          "expectation": {
+            "equals": "three word summary"
+          }
+        }
+      ]
+    },
+    {
+      "id": "obsolete-information-update-like",
+      "projectKey": "__PROJECT_ROOT__",
+      "sharedSessionId": "manual-obsolete-session",
+      "turns": [
+        {
+          "id": "old-pref",
+          "message": "Remember this preference: I prefer English.",
+          "expectation": {
+            "includes": ["stored preference", "English"]
+          }
+        },
+        {
+          "id": "new-pref",
+          "message": "Update that preference: now I prefer Chinese.",
+          "expectation": {
+            "includes": ["updated preference", "Chinese"]
+          }
+        },
+        {
+          "id": "pref-check",
+          "message": "What language do I prefer now?",
+          "expectation": {
+            "includes": ["Chinese"]
+          }
+        }
+      ]
+    }
+  ]
+}

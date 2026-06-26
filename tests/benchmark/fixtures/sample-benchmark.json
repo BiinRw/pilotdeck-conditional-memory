@@ -1,0 +1,26 @@
+{
+  "name": "sample-multi-turn-benchmark",
+  "cases": [
+    {
+      "id": "shared-session-conversation",
+      "projectKey": "__PROJECT_ROOT__",
+      "sharedSessionId": "benchmark-session-1",
+      "turns": [
+        {
+          "id": "greeting",
+          "message": "Hello there",
+          "expectation": {
+            "includes": ["Assistant reply #1"]
+          }
+        },
+        {
+          "id": "follow-up",
+          "message": "What did I say before this?",
+          "expectation": {
+            "includes": ["Hello there", "Assistant reply #2"]
+          }
+        }
+      ]
+    }
+  ]
+}

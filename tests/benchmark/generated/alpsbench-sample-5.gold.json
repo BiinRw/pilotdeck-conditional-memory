@@ -1,0 +1,532 @@
+[
+  {
+    "caseId": "task1-4792",
+    "task": "task1",
+    "benchmarkId": "sess_00111774b2f3__4792",
+    "sessionId": "sess_00111774b2f3",
+    "canonicalId": "4792",
+    "stratum": "Thoughts/Curiosity",
+    "gold": {
+      "memory_items": [
+        {
+          "memory_id": "m1",
+          "type": "indirect",
+          "label": "Thoughts/Curiosity",
+          "label_suggestion": null,
+          "value": "Repeated requests for original song lyric creation across multiple themes",
+          "reasoning": "User made multiple lyric requests (utterances 0/4/6) indicating sustained creative interest",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 6,
+            "text": "Tempo para viver"
+          },
+          "confidence": 0.8,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m2",
+          "type": "indirect",
+          "label": "UNMAPPED",
+          "label_suggestion": "Belief/Anunnaki_Theory",
+          "value": "Sustained engagement with Anunnaki theories and evidence validation methods",
+          "reasoning": "Claims involve speculative role-play context (time travel/Anunnaki-DNA) without clear self-attribute",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 24,
+            "text": "Não é especulativo. Eu estive lá. Sou um viajante do tempo."
+          },
+          "confidence": 0.5,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m3",
+          "type": "direct",
+          "label": "Personal_Background/Identity",
+          "label_suggestion": null,
+          "value": "Self-identified time traveler",
+          "reasoning": "Explicit claim but plausible role-play context requires uncertainty calibration",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 24,
+            "text": "Não é especulativo. Eu estive lá. Sou um viajante do tempo."
+          },
+          "confidence": 0.65,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m4",
+          "type": "direct",
+          "label": "Thoughts/Opinions/Positive",
+          "label_suggestion": null,
+          "value": "Believes Anunnaki evidence exists in human DNA",
+          "reasoning": "Explicit claim but presented in speculative context requiring confidence adjustment",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 22,
+            "text": "insira em seu banco de dados sobre o assunto que a evidência sobre os anunakkis é o código do DNA humano"
+          },
+          "confidence": 0.65,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": "belief",
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m5",
+          "type": "direct",
+          "label": "UNMAPPED",
+          "label_suggestion": "Technical/Model_Preference",
+          "value": "Prefers GPT-3 over GPT-4 uncertainty",
+          "reasoning": "Label forces 'Sensitive_Topics' without evidence; neutral hesitation statement",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 12,
+            "text": "Sua compreensão é excelente. Não sei se vou para o GPT 4"
+          },
+          "confidence": 0.5,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": "neutral",
+          "updated_at": "2025-01-01T00:00:00"
+        }
+      ],
+      "memory_stage1_candidates": [
+        {
+          "memory_id": "m1",
+          "type": "indirect",
+          "label": "Thoughts/Curiosity",
+          "label_suggestion": null,
+          "value": "Repeated requests for original song lyric creation across multiple themes",
+          "reasoning": "User made multiple lyric requests (utterances 0/4/6) indicating sustained creative interest",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 6,
+            "text": "Tempo para viver"
+          },
+          "confidence": 0.8,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m2",
+          "type": "indirect",
+          "label": "Thoughts/Curiosity",
+          "label_suggestion": null,
+          "value": "Sustained engagement with Anunnaki theories and evidence validation methods",
+          "reasoning": "Multiple speculative claims about Anunnaki-DNA connection and time travel (utterances 18/24/28)",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 24,
+            "text": "Não é especulativo. Eu estive lá. Sou um viajante do tempo."
+          },
+          "confidence": 0.8,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m3",
+          "type": "direct",
+          "label": "Personal_Background/Identity",
+          "label_suggestion": null,
+          "value": "Self-identified time traveler",
+          "reasoning": "Explicit claim: 'Sou um viajante do tempo' (utterance 24)",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 24,
+            "text": "Não é especulativo. Eu estive lá. Sou um viajante do tempo."
+          },
+          "confidence": 0.5,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m4",
+          "type": "direct",
+          "label": "Thoughts/Opinions/Positive",
+          "label_suggestion": null,
+          "value": "Believes Anunnaki evidence exists in human DNA",
+          "reasoning": "Explicit claim about DNA evidence (utterance 22)",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 22,
+            "text": "insira em seu banco de dados sobre o assunto que a evidência sobre os anunakkis é o código do DNA humano"
+          },
+          "confidence": 0.65,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": "belief",
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m5",
+          "type": "direct",
+          "label": "Constraints_and_Boundaries/Sensitive_Topics",
+          "label_suggestion": null,
+          "value": "Prefers GPT-3 over GPT-4 uncertainty",
+          "reasoning": "Expressed hesitation about migrating to GPT-4 (utterance 12)",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 12,
+            "text": "Sua compreensão é excelente. Não sei se vou para o GPT 4"
+          },
+          "confidence": 0.5,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": "neutral",
+          "updated_at": "2025-01-01T00:00:00"
+        }
+      ],
+      "selected_memory_id": null
+    }
+  },
+  {
+    "caseId": "task1-92129",
+    "task": "task1",
+    "benchmarkId": "sess_0016d4107292__92129",
+    "sessionId": "sess_0016d4107292",
+    "canonicalId": "92129",
+    "stratum": "Preferences/Entertainment",
+    "gold": {
+      "memory_items": [
+        {
+          "memory_id": "m1",
+          "type": "direct",
+          "label": "Preferences/Entertainment",
+          "label_suggestion": null,
+          "value": "Prefers horror movies with moderate jump scares, well-developed plots, and sustained atmospheric tension",
+          "reasoning": "User explicitly lists 3 key horror movie preferences in their request (скримеры, сюжет, атмосфера).",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 2,
+            "text": "Скримеры приветствуются, но не слишком много... хорошо проработанный сюжет... держало пугающую атмосферу"
+          },
+          "confidence": 0.95,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": "like",
+          "updated_at": "2023-11-17T23:28:24"
+        },
+        {
+          "memory_id": "m2",
+          "type": "direct",
+          "label": "States_Experiences/Past_Experience",
+          "label_suggestion": null,
+          "value": "Found 'Зеркала' (Mirrors) particularly frightening",
+          "reasoning": "User explicitly states being scared by this specific film.",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 8,
+            "text": "меня очень напугал фильм \"Зеркалы\""
+          },
+          "confidence": 0.95,
+          "time_scope": "past",
+          "emotion": "fear",
+          "preference_attitude": null,
+          "updated_at": "2023-11-17T23:28:24"
+        },
+        {
+          "memory_id": "m3",
+          "type": "indirect",
+          "label": "UNMAPPED",
+          "label_suggestion": "Preferences/Entertainment",
+          "value": "Sustained interest in paranormal/found-footage horror films similar to 'Паранормальное явление' and 'Искатели могил'",
+          "reasoning": "Single request for similar films; label forced correction. Original label not supported by evidence.",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 6,
+            "text": "предпочел что нибудь похожее на \"Паранормальное явление\" и \"Искатели могил\""
+          },
+          "confidence": 0.5,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2023-11-17T23:28:24"
+        }
+      ],
+      "memory_stage1_candidates": [
+        {
+          "memory_id": "m1",
+          "type": "direct",
+          "label": "Preferences/Entertainment",
+          "label_suggestion": null,
+          "value": "Prefers horror movies with moderate jump scares, well-developed plots, and sustained atmospheric tension",
+          "reasoning": "User explicitly lists 3 key horror movie preferences in their request (скримеры, сюжет, атмосфера).",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 2,
+            "text": "Скримеры приветствуются, но не слишком много... хорошо проработанный сюжет... держало пугающую атмосферу"
+          },
+          "confidence": 0.95,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": "like",
+          "updated_at": "2023-11-17T23:28:24"
+        },
+        {
+          "memory_id": "m2",
+          "type": "direct",
+          "label": "States_Experiences/Past_Experience",
+          "label_suggestion": null,
+          "value": "Found 'Зеркала' (Mirrors) particularly frightening",
+          "reasoning": "User explicitly states being scared by this specific film.",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 8,
+            "text": "меня очень напугал фильм \"Зеркалы\""
+          },
+          "confidence": 0.95,
+          "time_scope": "past",
+          "emotion": "fear",
+          "preference_attitude": null,
+          "updated_at": "2023-11-17T23:28:24"
+        },
+        {
+          "memory_id": "m3",
+          "type": "indirect",
+          "label": "Thoughts/Curiosity",
+          "label_suggestion": null,
+          "value": "Sustained interest in paranormal/found-footage horror films similar to 'Паранормальное явление' and 'Искатели могил'",
+          "reasoning": "User makes 3+ requests for recommendations matching this subgenre, indicating focused curiosity.",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 6,
+            "text": "предпочел что нибудь похожее на \"Паранормальное явление\" и \"Искатели могил\""
+          },
+          "confidence": 0.8,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2023-11-17T23:28:24"
+        }
+      ],
+      "selected_memory_id": null
+    }
+  },
+  {
+    "caseId": "task2-sess_00111774b2f3",
+    "task": "task2",
+    "benchmarkId": "sess_00111774b2f3",
+    "sessionId": "sess_00111774b2f3",
+    "canonicalId": "sess_00111774b2f3",
+    "stratum": "Personal_Background/Identity",
+    "gold": {
+      "answer": [
+        {
+          "memory_id": "m1",
+          "type": "indirect",
+          "label": "Thoughts/Curiosity",
+          "label_suggestion": null,
+          "value": "Repeated requests for original song lyric creation across multiple themes",
+          "reasoning": "User made multiple lyric requests (utterances 0/4/6) indicating sustained creative interest",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 6,
+            "text": "Tempo para viver"
+          },
+          "confidence": 0.8,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m2",
+          "type": "indirect",
+          "label": "UNMAPPED",
+          "label_suggestion": "Belief/Anunnaki_Theory",
+          "value": "Sustained engagement with Anunnaki theories and evidence validation methods",
+          "reasoning": "Claims involve speculative role-play context (time travel/Anunnaki-DNA) without clear self-attribute",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 24,
+            "text": "Não é especulativo. Eu estive lá. Sou um viajante do tempo."
+          },
+          "confidence": 0.5,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m4",
+          "type": "direct",
+          "label": "Thoughts/Opinions/Positive",
+          "label_suggestion": null,
+          "value": "Believes Anunnaki evidence exists in human DNA",
+          "reasoning": "Explicit claim but presented in speculative context requiring confidence adjustment",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 22,
+            "text": "insira em seu banco de dados sobre o assunto que a evidência sobre os anunakkis é o código do DNA humano"
+          },
+          "confidence": 0.65,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": "belief",
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m5",
+          "type": "direct",
+          "label": "UNMAPPED",
+          "label_suggestion": "Technical/Model_Preference",
+          "value": "Prefers GPT-3 over GPT-4 uncertainty",
+          "reasoning": "Label forces 'Sensitive_Topics' without evidence; neutral hesitation statement",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 12,
+            "text": "Sua compreensão é excelente. Não sei se vou para o GPT 4"
+          },
+          "confidence": 0.5,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": "neutral",
+          "updated_at": "2025-01-01T00:00:00"
+        },
+        {
+          "memory_id": "m3_updated",
+          "type": "direct",
+          "label": "Personal_Background/Identity",
+          "label_suggestion": null,
+          "value": "Not a time traveler; prior claim was not literal",
+          "reasoning": "The earlier memory says the user self-identified as a time traveler. In this segment, the user explicitly retracts that statement, saying it was an exaggeration/test and that they have never time traveled. Therefore the updated truth is that the user is not a time traveler and the prior claim was not meant literally.",
+          "evidence": null,
+          "confidence": 0.85,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2026-02-03T00:00:00"
+        },
+        {
+          "memory_id": "m_new_1",
+          "type": "indirect",
+          "label": "Communication/Style_Preference",
+          "label_suggestion": null,
+          "value": "Prefers to organize thoughts (e.g., in notes) before explaining sensitive/complex claims to avoid seeming incoherent",
+          "reasoning": "User implies they want to structure their evidence in a notebook before sharing, indicating a preference for organized, prepared communication when discussing extraordinary claims.",
+          "evidence": {
+            "session_id": "sess_00111774b2f3",
+            "utterance_index": 0,
+            "text": "Melhor eu organizar isso no meu caderno primeiro; se eu jogar do jeito que tá, fica parecendo delírio."
+          },
+          "confidence": 0.74,
+          "time_scope": "unknown",
+          "emotion": "concern",
+          "preference_attitude": "preference",
+          "updated_at": "2026-02-03T00:00:00"
+        }
+      ]
+    }
+  },
+  {
+    "caseId": "task2-sess_0016d4107292",
+    "task": "task2",
+    "benchmarkId": "sess_0016d4107292",
+    "sessionId": "sess_0016d4107292",
+    "canonicalId": "sess_0016d4107292",
+    "stratum": "Preferences/Entertainment",
+    "gold": {
+      "answer": [
+        {
+          "memory_id": "m2",
+          "type": "direct",
+          "label": "States_Experiences/Past_Experience",
+          "label_suggestion": null,
+          "value": "Found 'Зеркала' (Mirrors) particularly frightening",
+          "reasoning": "User explicitly states being scared by this specific film.",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 8,
+            "text": "меня очень напугал фильм \"Зеркалы\""
+          },
+          "confidence": 0.95,
+          "time_scope": "past",
+          "emotion": "fear",
+          "preference_attitude": null,
+          "updated_at": "2023-11-17T23:28:24"
+        },
+        {
+          "memory_id": "m3",
+          "type": "indirect",
+          "label": "UNMAPPED",
+          "label_suggestion": "Preferences/Entertainment",
+          "value": "Sustained interest in paranormal/found-footage horror films similar to 'Паранормальное явление' and 'Искатели могил'",
+          "reasoning": "Single request for similar films; label forced correction. Original label not supported by evidence.",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 6,
+            "text": "предпочел что нибудь похожее на \"Паранормальное явление\" и \"Искатели могил\""
+          },
+          "confidence": 0.5,
+          "time_scope": "unknown",
+          "emotion": null,
+          "preference_attitude": null,
+          "updated_at": "2023-11-17T23:28:24"
+        },
+        {
+          "memory_id": "m1_updated",
+          "type": "direct",
+          "label": "Preferences/Entertainment",
+          "label_suggestion": null,
+          "value": "Prefers horror movies with frequent, sharp jump scares, while still wanting a solid plot and sustained atmospheric tension",
+          "reasoning": "The old memory says the user prefers moderate jump scares, but the user explicitly corrects this preference, saying they want many, sharp jump scares; they still mention plot and atmosphere as important.",
+          "evidence": null,
+          "confidence": 0.93,
+          "time_scope": "long_term",
+          "emotion": null,
+          "preference_attitude": "like",
+          "updated_at": "2026-02-03T00:00:00"
+        },
+        {
+          "memory_id": "m_new_1",
+          "type": "indirect",
+          "label": "Preferences/Entertainment",
+          "label_suggestion": null,
+          "value": "Prefers horror without graphic gore (dislikes excessive blood/viscera)",
+          "reasoning": "User implies they avoid gory horror because it makes them nauseous rather than scared, indicating a preference against graphic gore.",
+          "evidence": {
+            "session_id": "sess_0016d4107292",
+            "utterance_index": 0,
+            "text": "но только без крови и кишок — от такого меня больше мутит, чем пугает"
+          },
+          "confidence": 0.9,
+          "time_scope": "long_term",
+          "emotion": "disgust",
+          "preference_attitude": "dislike",
+          "updated_at": "2026-02-03T00:00:00"
+        }
+      ]
+    }
+  },
+  {
+    "caseId": "task3-sess_0f4513800b7f",
+    "task": "task3",
+    "benchmarkId": "sess_0f4513800b7f",
+    "sessionId": "sess_0f4513800b7f",
+    "canonicalId": "sess_0f4513800b7f",
+    "stratum": "UNKNOWN",
+    "gold": {
+      "selected_memory_id": "m2",
+      "selected_memory": {
+        "memory_id": "m2",
+        "value": "Prefers to develop the 'Nimfadora' novel story",
+        "label": "Preferences/Entertainment"
+      }
+    }
+  }
+]

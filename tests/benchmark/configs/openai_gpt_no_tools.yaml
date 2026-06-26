@@ -1,0 +1,29 @@
+schemaVersion: 1
+
+agent:
+  model: openai/gpt-4.1-nano
+
+model:
+  providers:
+    openai:
+      protocol: openai
+      url: https://api.gptsapi.net/v1
+      apiKey: ${OPENAI_API_KEY}
+      headers: {}
+      timeoutMs: 120000
+      extraBody: {}
+      models:
+        gpt-4.1-nano:
+          capabilities:
+            supportsToolUse: false
+            supportsStreaming: true
+            supportsParallelToolCalls: false
+            supportsThinking: false
+            supportsJsonSchema: true
+            supportsSystemPrompt: true
+            supportsPromptCache: false
+            maxContextTokens: 1047576
+            maxOutputTokens: 32768
+
+memory:
+  enabled: false

@@ -1,0 +1,57 @@
+# Copy this file to:
+#   tests/benchmark/configs/real-model.yaml
+# then fill in the values below.
+#
+# After that, run:
+#   npm run benchmark:real -- --config tests/benchmark/configs/real-model.yaml --suite <your-suite.json>
+#
+# Supported protocols in the current codebase:
+#   - openai
+#   - anthropic
+#
+# For OpenAI-compatible local or hosted APIs, use protocol: openai.
+
+schemaVersion: 1
+
+agent:
+  # Format: <provider_id>/<model_id>
+  model: openai/gpt-4.1-nano
+
+model:
+  providers:
+    openai:
+      # One of: openai | anthropic
+      protocol: openai
+
+      # API base URL, e.g.:
+      #   https://api.openai.com/v1
+      #   https://openrouter.ai/api/v1
+      #   http://127.0.0.1:8000/v1
+      url: https://api.gptsapi.net/v1
+
+      # Your API key
+      apiKey: ${OPENAI_API_KEY}
+      # Optional extra headers
+      headers: {}
+
+      # Optional request timeout in milliseconds
+      timeoutMs: 120000
+
+      # Optional provider-specific extra request body fields
+      extraBody: {}
+
+      models:
+        gpt-4.1-nano:
+          capabilities:
+            supportsToolUse: true
+            supportsStreaming: true
+            supportsParallelToolCalls: true
+            supportsThinking: false
+            supportsJsonSchema: true
+            supportsSystemPrompt: true
+            supportsPromptCache: false
+            maxContextTokens: 1047576
+            maxOutputTokens: 32768
+
+memory:
+  enabled: false
