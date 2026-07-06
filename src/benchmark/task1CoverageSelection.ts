@@ -7,6 +7,9 @@ export type CoverageSelectionOptions<T extends CoverageItem> = {
   beamWidth?: number;
   prioritySlack?: number;
   minCoverageGain?: number;
+  priorityWeight?: number;
+  coverageWeight?: number;
+  overlapPenalty?: number;
 };
 
 const PRIORITY_WEIGHT = 1.0;
@@ -48,7 +51,12 @@ export function selectCoverageFirstItems<T extends CoverageItem>(
   const searchCandidates = baseline.length >= maxItems
     ? candidates.filter((candidate) => candidate.priorityScore >= priorityFloor)
     : candidates;
-  const baselineState = baseline.length > 0 ? buildState(baseline) : emptyState<T>();
+  const weights = {
+    priorityWeight: Math.max(0, options.priorityWeight ?? PRIORITY_WEIGHT),
+    coverageWeight: Math.max(0, options.coverageWeight ?? COVERAGE_WEIGHT),
+    overlapPenalty: Math.max(0, options.overlapPenalty ?? OVERLAP_PENALTY),
+  };
+  const baselineState = baseline.length > 0 ? buildState(baseline, weights) : emptyState<T>();
 
   const beamWidth = Math.max(1, Math.floor(options.beamWidth ?? 48));
   let beam: CoverageState<T>[] = [emptyState()];
@@ -67,7 +75,7 @@ export function selectCoverageFirstItems<T extends CoverageItem>(
         }
 
         const nextCandidates = [...state.candidates, candidate];
-        const nextState = buildState(nextCandidates);
+        const nextState = buildState(nextCandidates, weights);
         const existing = next.get(nextState.key);
         if (!existing || compareState(nextState, existing) < 0) {
           next.set(nextState.key, nextState);
@@ -97,17 +105,22 @@ export function task1CoverageFeatures(item: CoverageItem): Map<string, number> {
   const label = field(item, "label").toLowerCase();
   const labelSuggestion = field(item, "label_suggestion").toLowerCase();
   const memoryClass = field(item, "memory_class").toLowerCase();
+  const memoryLayer = field(item, "memory_layer").toLowerCase();
   const condition = field(item, "condition").toLowerCase();
   const dimension = field(item, "dimension").toLowerCase();
+  const sourceKind = field(item, "source_kind").toLowerCase();
   const value = field(item, "value");
   const evidence = field(item, "evidence");
   const text = normalize(`${label} ${labelSuggestion} ${memoryClass} ${condition} ${dimension} ${value} ${evidence}`);
 
   addFeature(features, `label:${label || "unknown"}`, 0.45);
   addFeature(features, `label_family:${labelFamily(label)}`, 0.25);
-  if (memoryClass) addFeature(features, `class:${memoryClass}`, 0.2);
-  if (dimension) addFeature(features, `dimension:${dimension}`, 0.45);
+  if (memoryClass) addFeature(features, `class:${memoryClass}`, 0.25);
+  if (memoryLayer) addFeature(features, `layer:${memoryLayer}`, 0.55);
+  if (dimension) addFeature(features, `dimension:${dimension}`, 0.75);
+  if (sourceKind) addFeature(features, `source:${sourceKind}`, 0.35);
   if (condition) addFeature(features, `condition:${condition}`, 0.65);
+  if (memoryLayer && dimension) addFeature(features, `slot:${memoryLayer}:${dimension}`, 0.85);
 
   for (const topic of topicFeatures(text)) {
     addFeature(features, `topic:${topic}`, 0.75);
@@ -147,7 +160,14 @@ function selectPriorityFirst<T extends CoverageItem>(
   return selected;
 }
 
-function buildState<T extends CoverageItem>(candidates: CoverageCandidate<T>[]): CoverageState<T> {
+function buildState<T extends CoverageItem>(
+  candidates: CoverageCandidate<T>[],
+  weights: {
+    priorityWeight: number;
+    coverageWeight: number;
+    overlapPenalty: number;
+  },
+): CoverageState<T> {
   const featureWeights = new Map<string, number[]>();
   let priorityScore = 0;
   for (const candidate of candidates) {
@@ -173,7 +193,7 @@ function buildState<T extends CoverageItem>(candidates: CoverageCandidate<T>[]):
   return {
     candidates,
     indexSet,
-    score: priorityScore * PRIORITY_WEIGHT + coverage * COVERAGE_WEIGHT - overlap * OVERLAP_PENALTY,
+    score: priorityScore * weights.priorityWeight + coverage * weights.coverageWeight - overlap * weights.overlapPenalty,
     priorityScore,
     key,
   };
@@ -197,13 +217,13 @@ function topicFeatures(text: string): string[] {
   const topics: string[] = [];
   const add = (topic: string) => topics.push(topic);
 
-  if (/\b(lives?|resident|based)\b|address|location|kabul|chongqing|beijing|paris|住在/u.test(text)) add("location");
-  if (/\bborn\b|birth|nationality|afghan|identity|passport/u.test(text)) add("identity");
+  if (/\b(lives?|resident|based)\b|address|location|住在/u.test(text)) add("location");
+  if (/\bborn\b|birth|nationality|identity|passport/u.test(text)) add("identity");
   if (/\bwork|worked|occupation|specialist|teacher|recruiter|engineer|job|career/u.test(text)) add("occupation");
   if (/\beducation|degree|bachelor|school|university|student|hkdse/u.test(text)) add("education");
   if (/\bfamily|mother|father|child|children|son|daughter|cousin|spouse|husband|wife/u.test(text)) add("family");
-  if (/\bfriend|valera|volunteer|relationship/u.test(text)) add("relationship");
-  if (/\bhealth|cesarean|c-section|surgery|stress|sleep|toxin|aip|autoimmune|diet|inflammation/u.test(text)) add("health");
+  if (/\bfriend|volunteer|relationship|amig[oa]\b/u.test(text)) add("relationship");
+  if (/\bhealth|surgery|stress|sleep|toxin|autoimmune|diet|inflammation/u.test(text)) add("health");
   if (/\bgoal|wants? to|would like to|plan|learning|interested in|curious|curiosity/u.test(text)) add("goal_or_curiosity");
   if (/\bstory|creative|writing|inspiration|inspired|theme|tone|character|antagonist|setting|name|novel/u.test(text)) add("creative_context");
   if (/\btravel|trip|tourist|destination|budget|metro|subway|quiet|crowded|itinerary/u.test(text)) add("travel_context");

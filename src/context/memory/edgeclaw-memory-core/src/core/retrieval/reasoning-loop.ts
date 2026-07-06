@@ -441,25 +441,31 @@ export class ReasoningRetriever {
     );
 
     let gateDebug: RetrievalPromptDebug | undefined;
-    const route = await this.extractor.decideFileMemoryRoute({
+    let route = await this.extractor.decideFileMemoryRoute({
       query,
       recentMessages: options.recentMessages,
       debugTrace: (debug) => {
         gateDebug = debug;
       },
     });
+    const gateRoute = route;
+    if (mode === "explicit" && route === "none") {
+      route = "user";
+    }
     pushStep(
       trace,
       "memory_gate",
       "Memory Gate",
       route === "none" ? "warning" : "success",
       query,
-      `route=${route}`,
+      gateRoute === route ? `route=${route}` : `route=${route}; gateRoute=${gateRoute}; explicitFallback=user`,
       {
         titleI18n: traceI18n("trace.step.memory_gate", "Memory Gate"),
         details: [
           kvDetail("gate-route", "Route", [
             { label: "route", value: route },
+            { label: "gateRoute", value: gateRoute },
+            { label: "explicitFallback", value: gateRoute === route ? "no" : "user" },
             { label: "recentUserMessages", value: recentUserMessages(options.recentMessages).length },
             { label: "workspaceHint", value: options.workspaceHint ?? "" },
           ], traceI18n("trace.detail.route", "Route")),

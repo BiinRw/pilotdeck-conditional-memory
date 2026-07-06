@@ -64,8 +64,8 @@ import { sanitizeSessionIdForPath } from "../session/storage/ProjectSessionStora
 import { readWebSessionMessages } from "../web/server/readSessionMessages.js";
 import { describeWebProject, listWebProjects } from "../web/server/listProjects.js";
 import { BackgroundTaskRuntime } from "../task/runtime/BackgroundTaskRuntime.js";
-import { createBuiltinRegistry, createPlanFileManager } from "../tool/index.js";
-import type { PilotDeckToolDefinition, ToolRegistry, PilotDeckElicitationChannel } from "../tool/index.js";
+import { createBuiltinRegistry, createPlanFileManager, ToolRegistry } from "../tool/index.js";
+import type { PilotDeckToolDefinition, PilotDeckElicitationChannel } from "../tool/index.js";
 import { createRouterRuntime, type RouterRuntime } from "../router/index.js";
 import { SessionRouterStore } from "../router/session/SessionRouterStore.js";
 import type { RouterEventBus, RouterEvent } from "../router/protocol/events.js";
@@ -117,6 +117,12 @@ export type CreateLocalGatewayOptions = {
    */
   memoryMode?: "disabled" | "read_only" | "read_write";
   memoryStrategy?: "vanilla" | "selective" | "conditional" | "oracle";
+  /**
+   * When true, agent sessions are created with an empty tool registry and
+   * per-session MCP servers are not started. Intended for benchmark final-QA
+   * turns where retrieved context should be the only evidence source.
+   */
+  disableTools?: boolean;
 };
 
 export type SubsystemUpdate = {
@@ -181,6 +187,7 @@ export function createLocalGateway(options: CreateLocalGatewayOptions = {}): Cre
     autoElicitation: options.autoElicitation,
     memoryMode: options.memoryMode,
     memoryStrategy: options.memoryStrategy ?? "vanilla",
+    disableTools: options.disableTools,
     onProjectActivated: (activeProjectRoot) => extensionWatchManager.watchProject(activeProjectRoot),
   });
   const defaultRuntime = registry.resolve();
@@ -302,6 +309,7 @@ type ProjectRuntimeRegistryOptions = {
   now: () => Date;
   memoryMode?: "disabled" | "read_only" | "read_write";
   memoryStrategy?: "vanilla" | "selective" | "conditional" | "oracle";
+  disableTools?: boolean;
   extraTools?: PilotDeckToolDefinition[];
   sessionOverrides?: SessionConfigOverrides;
   additionalWorkingDirectories?: string[];
@@ -732,12 +740,14 @@ class ProjectRuntimeRegistry {
   private async prepareSessionRuntime(context: GatewaySessionContext) {
     const runtime = this.resolve(context.projectKey);
     await runtime.pluginRuntime.refresh();
-    await this.ensureMcpReady(runtime);
+    if (!this.options.disableTools) {
+      await this.ensureMcpReady(runtime);
+    }
     const contributions = runtime.pluginRuntime.snapshotContributions();
 
     // -- per-session MCP runtime (e.g. browser-use) --------------------
-    let sessionTools: ToolRegistry = runtime.tools;
-    const perSpecs = runtime.perSessionServerSpecs;
+    let sessionTools: ToolRegistry = this.options.disableTools ? new ToolRegistry() : runtime.tools;
+    const perSpecs = this.options.disableTools ? undefined : runtime.perSessionServerSpecs;
     const maxInstances = runtime.snapshot.config.gateway?.maxPerSessionMcpInstances ?? 5;
     if (perSpecs && perSpecs.length > 0 && this.sessionMcpRuntimes.size < maxInstances) {
       this.evictSessionMcp(context.sessionKey);

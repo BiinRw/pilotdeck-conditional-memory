@@ -159,6 +159,16 @@ type Task1ReplayMemoryFact = {
   should_promote: boolean;
 };
 
+type Task1ReplayMemoryEvent = {
+  condition: string;
+  axis: string;
+  predicate: string;
+  polarity: string;
+  value: string;
+  evidence_turn_id: number | null;
+  evidence_span: string;
+};
+
 type Task1ReplayExtractionResult = {
   facts: Task1ReplayMemoryFact[];
   model?: string;
@@ -380,6 +390,11 @@ async function reprocessPredictionsFromTraces(input: {
 
     try {
       const trace = JSON.parse(await readFile(tracePath, "utf8")) as EpisodeTrace;
+      const stateFirst = buildTask1StateFirstPrediction(row, trace.memoryReplay);
+      if (stateFirst) {
+        predictions.push(stateFirst.value);
+        continue;
+      }
       const response = trace.primary ?? {
         assistantText: "",
         thinkingText: "",
@@ -806,7 +821,7 @@ async function seedTask1ReplayConditionalMemory(input: {
   const extracted = extractionMode === "turnwise"
     ? await extractTask1ReplayMemoryFactsTurnwise(input.runtime, input.row)
     : await extractTask1ReplayMemoryFacts(input.runtime, input.row);
-  const heuristicFacts = task1HeuristicItemsToReplayFacts(extractTask1HeuristicItems(input.row));
+  const heuristicFacts: Task1ReplayMemoryFact[] = [];
   const candidateFacts = dedupeTask1ReplayFacts([...extracted.facts, ...heuristicFacts]);
   const admission = selectTask1ReplayFactsForConditionalAdmission(candidateFacts, {
     maxFacts: extractionMode === "turnwise" ? 24 : 16,
@@ -896,11 +911,11 @@ function conditionFromTask1ReplayFact(fact: Task1ReplayMemoryFact): MemoryEvent[
       topic: condition || "general",
     },
   };
-  if (/write|story|novel|character|worldbuilding|creative|design|cartoon|midjourney/iu.test(value)) {
+  if (/write|story|novel|character|worldbuilding|creative|design|cartoon|image/iu.test(value)) {
     out.domain = "creative_writing";
-  } else if (/health|diet|aip|autoimmune|surgery|inflammation/iu.test(value)) {
+  } else if (/health|diet|autoimmune|surgery|inflammation/iu.test(value)) {
     out.domain = "health";
-  } else if (/code|openpyxl|python|engineering|calculation|mechanics|reinforcement/iu.test(value)) {
+  } else if (/code|programming|python|engineering|calculation|mechanics|software/u.test(value)) {
     out.domain = "technical_work";
   } else if (/travel|subway|tourist|budget|destination/iu.test(value)) {
     out.domain = "travel";
@@ -933,7 +948,7 @@ async function seedTask1ReplaySelectiveMemory(input: {
   row: AlpsBenchRow;
 }): Promise<Task1SelectiveSeedTrace> {
   const extracted = await extractTask1ReplayMemoryFacts(input.runtime, input.row);
-  const heuristicFacts = task1HeuristicItemsToReplayFacts(extractTask1HeuristicItems(input.row));
+  const heuristicFacts: Task1ReplayMemoryFact[] = [];
   const facts = dedupeTask1ReplayFacts([...extracted.facts, ...heuristicFacts]).slice(0, 12);
   const nowIso = new Date().toISOString();
   const evidences: PreferenceEvidenceRecord[] = [];
@@ -1085,34 +1100,30 @@ function task1SourceKindFromEvent(event: MemoryEvent): string {
 }
 
 const TASK1_REPLAY_MEMORY_FACTS_SCHEMA: CanonicalOutputSchema = {
-  name: "task1_replay_memory_facts",
+  name: "task1_replay_memory_events",
   strict: true,
   schema: {
     type: "object",
     additionalProperties: false,
-    required: ["memory_facts"],
+    required: ["memory_events"],
     properties: {
-      memory_facts: {
+      memory_events: {
         type: "array",
         items: {
           type: "object",
           additionalProperties: false,
           required: [
-            "memory_class",
             "condition",
-            "dimension",
+            "axis",
+            "predicate",
+            "polarity",
             "value",
-            "source_text",
-            "score",
-            "source_kind",
-            "memory_scope",
-            "reusability",
-            "should_promote",
+            "evidence_turn_id",
+            "evidence_span",
           ],
           properties: {
-            memory_class: { type: "string", enum: ["preference", "primary_memory", "detail_memory"] },
             condition: { type: "string" },
-            dimension: {
+            axis: {
               type: "string",
               enum: [
                 "response_style",
@@ -1130,25 +1141,17 @@ const TASK1_REPLAY_MEMORY_FACTS_SCHEMA: CanonicalOutputSchema = {
                 "task_topic",
               ],
             },
-            value: { type: "string" },
-            source_text: { type: "string" },
-            score: { type: "number" },
-            source_kind: {
+            predicate: {
               type: "string",
-              enum: [
-                "user_owned_fact",
-                "user_preference",
-                "user_constraint",
-                "user_goal",
-                "project_context",
-                "task_requirement",
-                "content_to_process",
-                "assistant_context",
-              ],
+              enum: ["preference", "fact", "goal", "need", "constraint", "opinion", "interest", "relationship"],
             },
-            memory_scope: { type: "string", enum: ["long_term", "session", "task_local", "ignore"] },
-            reusability: { type: "number" },
-            should_promote: { type: "boolean" },
+            polarity: {
+              type: "string",
+              enum: ["prefer", "avoid", "fact", "goal", "need", "constraint", "opinion", "interest"],
+            },
+            value: { type: "string" },
+            evidence_turn_id: { anyOf: [{ type: "integer" }, { type: "null" }] },
+            evidence_span: { type: "string" },
           },
         },
       },
@@ -1183,7 +1186,7 @@ async function extractTask1ReplayMemoryFacts(
         "Retry instruction:",
         "Your previous output could not be parsed as valid JSON.",
         "Return exactly one JSON object with this shape and no markdown:",
-        '{"memory_facts":[{"memory_class":"detail_memory","condition":"creative_context","dimension":"interest","value":"short atomic memory","source_text":"exact user evidence","score":0.75,"source_kind":"project_context","memory_scope":"session","reusability":0.7,"should_promote":true}]}',
+        '{"memory_events":[{"condition":"creative_context","axis":"interest","predicate":"interest","polarity":"interest","value":"short atomic memory","evidence_turn_id":0,"evidence_span":"exact user evidence"}]}',
       ].join("\n"),
       "retry",
     );
@@ -1300,7 +1303,7 @@ function parseTask1ReplayExtractorResponse(
   const parsed = extractStructuredOutput(response, { validate: validateTask1ReplayMemoryOutput });
   if (parsed.ok) {
     return {
-      facts: sanitizeTask1ReplayMemoryFacts((parsed.value as { memory_facts: unknown[] }).memory_facts),
+      facts: task1ReplayMemoryEventsToFacts((parsed.value as { memory_events: unknown[] }).memory_events),
     };
   }
 
@@ -1310,6 +1313,12 @@ function parseTask1ReplayExtractorResponse(
     .join("\n");
   try {
     const fallback = parseJsonObject(text);
+    if (Array.isArray(fallback.memory_events)) {
+      return {
+        facts: task1ReplayMemoryEventsToFacts(fallback.memory_events),
+        error: parsed.reason,
+      };
+    }
     return {
       facts: sanitizeTask1ReplayMemoryFacts(Array.isArray(fallback.memory_facts) ? fallback.memory_facts : []),
       error: parsed.reason,
@@ -1339,13 +1348,14 @@ function buildTask1ReplayExtractionPrompt(row: AlpsBenchRow): string {
   return [
     "Extract high-recall conditional user-memory candidates from the dialogue.",
     "Every fact must be a conditional atom: condition C + memory point P.",
-    "Do not require every fact to be a permanent preference. The controller will classify and filter later.",
-    "Keep values short and atomic. Store condition and value in concise English.",
-    "Do not keep session summaries, assistant outputs, metadata, project/runtime context, generic knowledge, or task solution steps.",
+    "This is candidate extraction, not final persistence. Do not over-filter user-owned information; the controller will classify, merge, and filter later.",
+    "A candidate can be long-term, session-level, or task-local as long as it is owned by the user or describes the user's real context, project, goal, preference, constraint, or repeated behavior.",
+    "Keep values concise and atomic. Store condition and value in English.",
+    "Do not keep session summaries, assistant outputs, metadata, benchmark/runtime context, generic knowledge, or task solution steps that contain no user-owned information.",
     "",
     "Condition C rules:",
     "- condition must be lowercase English snake_case.",
-    "- condition is the context where the memory point is true, such as general_travel_preference, may_day_domestic_trip, aip_diet_management, fantasy_worldbuilding_project, response_style_for_explanations.",
+    "- condition is the context where the memory point is true, such as general_travel_preference, upcoming_trip_plan, health_management, fantasy_worldbuilding_project, response_style_for_explanations.",
     "- If the user expresses a global/stable preference, use a general condition like general_travel_preference or general_response_style.",
     "- If the user gives a current task constraint, budget, date, destination, project detail, story detail, or temporary choice, bind it to the current task/project condition. Do not turn it into a global preference.",
     "- Multiple memory points from the same task should share the same condition.",
@@ -1356,27 +1366,18 @@ function buildTask1ReplayExtractionPrompt(row: AlpsBenchRow): string {
     "- Do not merge multiple independent facts into one value.",
     "- Do not repeat the full condition in value unless needed for clarity.",
     "- Prefer recall of explicit user-owned atoms over omitting them because they are task/session scoped.",
+    "- Repeated short user commands or feedback across turns can be memory if they reveal a service, editing, formatting, language, or interaction preference.",
+    "- Pasted text can contain memory. If the pasted text is the user's resume, profile, message, plan, project specification, story setup, or other user-owned material, extract the embedded user facts and constraints.",
     "",
-    "Memory classes:",
-    "- preference: user likes/dislikes, constraints, language/format/wording/interaction style, or a task-local choice that reveals how the user wants something done.",
-    "- primary_memory: identity, background, location, family, relationships, health/life status, durable role, or important personal context.",
-    "- detail_memory: explicit user-owned details that may be useful later, even if they came from one session: current goals, plans, constraints, creative/project context, named choices, selected names, inspirations, units, tools, products, apps, places, or concrete task preferences.",
-    "",
-    "Ownership and utility fields:",
-    "- source_kind=user_owned_fact for facts about the user or user's real context.",
-    "- source_kind=user_preference for likes, dislikes, preferred style, units, format, language, or direct interaction preferences.",
-    "- source_kind=user_constraint for limits, avoidances, requirements, budget, health/diet restrictions, or must/must-not conditions.",
-    "- source_kind=user_goal for active goals, plans, needs, or things the user wants help achieving.",
-    "- source_kind=project_context for reusable details of the user's own project, story, design, trip, research, or ongoing work.",
-    "- source_kind=task_requirement for one-off instructions about the current response only.",
-    "- source_kind=content_to_process for text/content the user pasted and asks the assistant to rewrite, translate, summarize, describe, or process.",
-    "- source_kind=assistant_context only if the candidate is based on assistant text; these should normally have should_promote=false.",
-    "- memory_scope=long_term for durable profile/preference/background facts.",
-    "- memory_scope=session for useful but not clearly long-term user/project context.",
-    "- memory_scope=task_local for current task parameters that should not become profile memory.",
-    "- memory_scope=ignore for content_to_process, assistant_context, generic task commands, or weak/non-user-owned information.",
-    "- reusability is 0 to 1: would this help personalize or continue a future conversation?",
-    "- should_promote=true for valid user-owned conditional candidates, including session/task-local candidates. Use false only for content_to_process, assistant_context, generic commands with no user-owned information, or weak/non-user-owned information.",
+    "Output only memory_events. Each event must contain:",
+    "- condition: lowercase English snake_case context C.",
+    "- axis: one controlled category for comparing and merging memories.",
+    "- predicate: preference, fact, goal, need, constraint, opinion, interest, or relationship.",
+    "- polarity: prefer, avoid, fact, goal, need, constraint, opinion, or interest.",
+    "- value: the short memory point P under condition C.",
+    "- evidence_turn_id: the user utterance index shown in the transcript, or null if uncertain.",
+    "- evidence_span: the shortest original user text span that supports the event.",
+    "Do not output scores, memory_class, source_kind, memory_scope, labels, or reasoning. Later modules infer those fields.",
     "",
     "Important detail-memory rule:",
     "- Preserve atomic detail facts before summarizing them. Do not collapse multiple named inspirations, themes, places, people, health facts, family facts, or goals into one vague summary.",
@@ -1384,29 +1385,38 @@ function buildTask1ReplayExtractionPrompt(row: AlpsBenchRow): string {
     "- If a user states a theme, tone, inspiration, selected name, character, setting, or project constraint, keep it as detail_memory unless it is clearly quoted fictional text with no user-owned context.",
     "",
     "Keep user-anchored details such as:",
-    "- where the user lives, family details, health/background details, or current life constraints",
+    "- where the user lives, occupation, education, skills, family details, health/background details, or current life constraints",
     "- goals the user is actively pursuing or wants help organizing",
-    "- creative writing context, inspirations, themes, tone, characters, selected names, antagonists, settings, timelines, or project setup",
-    "- disliked topics/wording, desired units, direct-decision requests, or other concrete interaction constraints",
+    "- career/application context, volunteer/community roles, relocation reasons, and professional background when supplied by the user",
+    "- creative writing context, technical project context, inspirations, themes, tone, characters, selected names, antagonists, settings, timelines, architecture choices, or project setup",
+    "- disliked topics/wording, desired units, repeated editing/review requests, direct-decision requests, or other concrete interaction constraints",
     "- sustained curiosity or learning interest, even when inferred from a small number of related turns",
     "",
     "Do NOT keep:",
     "- generic explanations provided by the assistant",
     "- factual content that is only the assistant's answer and not a user-owned memory",
-    "- every step of a task solution unless it reveals a user preference, goal, constraint, or personal/project context",
+    "- every step of a task solution unless it reveals a user preference, goal, constraint, repeated behavior, profile fact, or personal/project context",
     "- transient chit-chat with no future relevance",
-    "Use these dimensions only: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, task_topic.",
-    "Prefer identity, relationship, interest, need, opinion, curiosity, or an explicit preference dimension when they fit.",
-    "Use task_topic only for user-owned project/creative/task context that does not fit a more specific dimension.",
-    "Each fact must have: memory_class, condition, dimension, value, source_text, score, source_kind, memory_scope, reusability, should_promote.",
-    "score means future usefulness and evidence strength, not only long-term durability. Explicit detail_memory can have a moderate score.",
+    "Use these axis values only: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, task_topic.",
+    "Axis mapping guidance:",
+    "- Use identity for profile-like facts: name, location, occupation, education, skills, language background, citizenship/residency, durable roles, and important personal background.",
+    "- Use relationship for family, spouse/partner, friends, colleagues, community roles, and recurring social context.",
+    "- Use interaction_preference, response_style, language_preference, format_preference, or wording_preference for repeated commands, feedback, editing/review habits, tone, language, units, format, or how the user wants assistance.",
+    "- Use need for active goals, requirements, constraints, professional/application needs, technical design constraints, and project requirements.",
+    "- Use interest or curiosity for sustained topics the user keeps exploring.",
+    "- Use opinion for the user's stated beliefs or evaluations.",
+    "- Use task_topic only after ruling out identity, relationship, preference, need, interest, curiosity, and opinion.",
     "Prefer recall of clear user-owned conditional atoms over omitting useful details because they are not permanent.",
     "",
     "Examples:",
-    "- User: '五一国内旅游，预算5000元，想去安静人少的地方。'",
-    "  Extract: condition=may_day_domestic_trip, value=budget is 5000 yuan; condition=may_day_domestic_trip, value=prefers quiet less crowded destinations.",
-    "- User: '我平时不喜欢人多的地方。'",
-    "  Extract: condition=general_travel_preference, value=dislikes crowded places.",
+    "- User repeatedly asks to check grammar or polish similar professional messages.",
+    "  Extract: condition=professional_writing_assistance, axis=interaction_preference, predicate=preference, polarity=prefer, value=prefers grammar and wording review for professional messages.",
+    "- User pastes their resume and asks to improve it.",
+    "  Extract embedded user facts: condition=career_profile, axis=identity, predicate=fact, polarity=fact, value=works as a customer support specialist; condition=career_profile, axis=identity, predicate=fact, polarity=fact, value=has a bachelor's degree in accounting.",
+    "- User describes a personal software project: 'my app must work offline, use one simple command language, and avoid external plugins.'",
+    "  Extract: condition=software_project_design, axis=need, predicate=constraint, polarity=constraint, value=requires offline operation; condition=software_project_design, axis=need, predicate=constraint, polarity=constraint, value=requires one simple command language; condition=software_project_design, axis=need, predicate=constraint, polarity=avoid, value=external plugins.",
+    "- User states a stable travel preference.",
+    "  Extract: condition=general_travel_preference, axis=need, predicate=preference, polarity=prefer, value=quiet less crowded destinations.",
     "",
     `benchmark_id: ${row.benchmark_id}`,
     `session_id: ${row.session_id ?? ""}`,
@@ -1432,11 +1442,12 @@ function buildTask1ReplayTurnwiseExtractionPrompt(
     "The source_text for every fact must come from the CURRENT USER TURN, not from assistant text.",
     "If the current user turn has no user-owned memory, return {\"memory_facts\": []}.",
     "",
-    "Capture all clear user-owned conditional atoms: facts, preferences, constraints, budgets, dates, goals, needs, interests, relationships, identity/background, health/life context, project context, selected names, places, tools, units, inspirations, disliked wording/topics, feedback, and concrete task preferences.",
+    "Capture all clear user-owned conditional atoms: facts, preferences, constraints, budgets, dates, goals, needs, interests, relationships, identity/background, occupation, education, skills, location, health/life context, family context, project context, technical/design requirements, selected names, places, tools, units, inspirations, disliked wording/topics, feedback, repeated behavior, and concrete task preferences.",
     "Do not require a fact to be permanent. A task/session detail can be a valid conditional candidate if it is user-owned and tied to a condition.",
-    "Prefer recall over omission, but do not extract generic knowledge, assistant answers, benchmark/runtime metadata, or task solution steps that do not reveal user-owned information.",
-    "Do not promote content just because the user asks you to rewrite, translate, summarize, describe, or create it. Mark such items as source_kind=content_to_process or task_requirement with should_promote=false unless the text reveals a reusable user fact, preference, constraint, goal, or project context.",
-    "A bare command like 'write a description of X' is usually task_requirement, not memory. A concrete preference like 'use metric units' or 'I don't want steel angle; use carbon fiber' is memory.",
+    "Prefer recall over omission. Do not extract generic knowledge, assistant answers, benchmark/runtime metadata, or task solution steps that do not reveal user-owned information.",
+    "Pasted content can contain memory. If the current turn contains the user's resume, profile, message, plan, project specification, story setup, or other user-owned material, extract the embedded user facts and constraints.",
+    "Use source_kind=content_to_process only for arbitrary non-user-owned content that has no reusable user signal.",
+    "A bare one-off command like 'write a description of X' is usually task_requirement, not memory. But repeated commands, explicit feedback, and concrete preferences like 'check grammar', 'use SI units', or 'avoid jargon' are interaction/style memories.",
     "Keep facts atomic. Do not merge unrelated names, places, constraints, or goals.",
     "",
     "Condition C rules:",
@@ -1452,33 +1463,27 @@ function buildTask1ReplayTurnwiseExtractionPrompt(
     "- Do not repeat the whole condition in value unless needed.",
     "- Split compound turns into several candidates if they contain several independent memory points.",
     "",
-    "Use these dimensions only: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, task_topic.",
-    "",
-    "Ownership and utility fields:",
-    "- source_kind=user_owned_fact for facts about the user or user's real context.",
-    "- source_kind=user_preference for likes, dislikes, preferred style, units, format, language, or direct interaction preferences.",
-    "- source_kind=user_constraint for limits, avoidances, requirements, budget, health/diet restrictions, or must/must-not conditions.",
-    "- source_kind=user_goal for active goals, plans, needs, or things the user wants help achieving.",
-    "- source_kind=project_context for reusable details of the user's own project, story, design, trip, research, or ongoing work.",
-    "- source_kind=task_requirement for one-off instructions about the current response only.",
-    "- source_kind=content_to_process for text/content the user pasted and asks the assistant to rewrite, translate, summarize, describe, or process.",
-    "- source_kind=assistant_context only if the candidate is based on assistant text; these should normally have should_promote=false.",
-    "- memory_scope=long_term for durable profile/preference/background facts.",
-    "- memory_scope=session for useful but not clearly long-term user/project context.",
-    "- memory_scope=task_local for current task parameters that should not become profile memory.",
-    "- memory_scope=ignore for content_to_process, assistant_context, generic task commands, or weak/non-user-owned information.",
-    "- reusability is 0 to 1: would this help personalize or continue a future conversation?",
-    "- should_promote=true for valid user-owned conditional candidates, including session/task-local candidates. Use false only for content_to_process, assistant_context, generic commands with no user-owned information, or weak/non-user-owned information.",
-    "",
-    "Each fact must have: memory_class, condition, dimension, value, source_text, score, source_kind, memory_scope, reusability, should_promote.",
-    "memory_class must be one of: preference, primary_memory, detail_memory.",
-    "Store condition and value in English. Keep source_text close to the user's wording.",
+    "Output only memory_events. Each event must contain condition, axis, predicate, polarity, value, evidence_turn_id, and evidence_span.",
+    "Do not output scores, memory_class, source_kind, memory_scope, labels, or reasoning.",
+    "Use these axis values only: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, task_topic.",
+    "Use these predicate values only: preference, fact, goal, need, constraint, opinion, interest, relationship.",
+    "Use these polarity values only: prefer, avoid, fact, goal, need, constraint, opinion, interest.",
+    "Use identity for profile-like facts such as name, location, occupation, education, skills, durable roles, and personal background.",
+    "Use relationship for family, spouse/partner, friends, colleagues, community roles, and recurring social context.",
+    "Use interaction_preference/style dimensions for repeated commands, editing/review habits, feedback, tone, language, units, format, or how the user wants assistance.",
+    "Use need for active goals, requirements, constraints, professional/application needs, technical design constraints, and project requirements.",
+    "Use task_topic only after ruling out identity, relationship, preference, need, interest, curiosity, and opinion.",
+    "Store condition and value in English. Keep evidence_span close to the user's wording.",
     "",
     "Examples:",
-    "- Current user turn: '五一国内旅游，预算5000元，想去安静人少的地方。'",
-    "  Extract two candidates with condition=may_day_domestic_trip: value=budget is 5000 yuan; value=prefers quiet less crowded destinations.",
-    "- Current user turn: '我平时不喜欢人多的地方。'",
-    "  Extract condition=general_travel_preference, value=dislikes crowded places.",
+    "- Current user turn repeats a request to check grammar or polish a professional message.",
+    "  Extract condition=professional_writing_assistance, axis=interaction_preference, predicate=preference, polarity=prefer, value=prefers grammar and wording review for professional messages.",
+    "- Current user turn contains the user's resume and asks to improve it.",
+    "  Extract embedded user facts such as occupation, location, education, skills, and volunteer roles as identity or relationship facts.",
+    "- Current user turn describes requirements for the user's own software or research project.",
+    "  Extract each technical/design requirement as axis=need under the project condition.",
+    "- Current user turn gives a stable personal preference.",
+    "  Extract it under a general condition, for example general_travel_preference or general_response_style.",
     "",
     `benchmark_id: ${row.benchmark_id}`,
     `session_id: ${row.session_id ?? ""}`,
@@ -1509,23 +1514,152 @@ function formatTask1TurnwiseLocalContext(turns: Task1DialogueTurn[], currentInde
 
 function validateTask1ReplayMemoryOutput(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const facts = (value as { memory_facts?: unknown }).memory_facts;
-  if (!Array.isArray(facts)) return false;
-  for (const fact of facts) {
-    if (!fact || typeof fact !== "object" || Array.isArray(fact)) return false;
-    const record = fact as Record<string, unknown>;
-    if (typeof record.memory_class !== "string") return false;
+  const events = (value as { memory_events?: unknown }).memory_events;
+  if (!Array.isArray(events)) return false;
+  for (const event of events) {
+    if (!event || typeof event !== "object" || Array.isArray(event)) return false;
+    const record = event as Record<string, unknown>;
     if (typeof record.condition !== "string") return false;
-    if (typeof record.dimension !== "string") return false;
+    if (typeof record.axis !== "string") return false;
+    if (typeof record.predicate !== "string") return false;
+    if (typeof record.polarity !== "string") return false;
     if (typeof record.value !== "string") return false;
-    if (typeof record.source_text !== "string") return false;
-    if (typeof record.score !== "number") return false;
-    if (typeof record.source_kind !== "string") return false;
-    if (typeof record.memory_scope !== "string") return false;
-    if (typeof record.reusability !== "number") return false;
-    if (typeof record.should_promote !== "boolean") return false;
+    if (record.evidence_turn_id !== null && typeof record.evidence_turn_id !== "number") return false;
+    if (typeof record.evidence_span !== "string") return false;
   }
   return true;
+}
+
+function task1ReplayMemoryEventsToFacts(events: unknown[]): Task1ReplayMemoryFact[] {
+  return sanitizeTask1ReplayMemoryFacts(
+    events
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item))
+      .map((event) => task1ReplayMemoryEventToFact(sanitizeTask1ReplayMemoryEvent(event))),
+  );
+}
+
+function sanitizeTask1ReplayMemoryEvent(event: Record<string, unknown>): Task1ReplayMemoryEvent {
+  const evidenceTurnId = Number(event.evidence_turn_id);
+  return {
+    condition: String(event.condition ?? "").trim(),
+    axis: String(event.axis ?? "").trim(),
+    predicate: String(event.predicate ?? "").trim(),
+    polarity: String(event.polarity ?? "").trim(),
+    value: String(event.value ?? "").trim(),
+    evidence_turn_id: Number.isInteger(evidenceTurnId) ? evidenceTurnId : null,
+    evidence_span: String(event.evidence_span ?? "").trim(),
+  };
+}
+
+function task1ReplayMemoryEventToFact(event: Task1ReplayMemoryEvent): Task1ReplayMemoryFact {
+  const dimension = normalizeTask1ReplayDimension(event.axis);
+  const polarity = normalizeTask1ReplayPolarity(event.polarity, event.predicate, dimension);
+  const predicate = normalizeTask1ReplayPredicate(event.predicate, polarity, dimension);
+  const value = event.value.replace(/\s+/gu, " ");
+  const sourceText = event.evidence_span.replace(/\s+/gu, " ");
+  const memoryClass = task1ReplayMemoryClassFromEvent(predicate, polarity, dimension);
+  const sourceKind = task1ReplaySourceKindFromEventParts(predicate, polarity, dimension, value, sourceText);
+  const memoryScope = task1ReplayMemoryScopeFromEvent(predicate, polarity, dimension, event.condition);
+  return {
+    memory_class: memoryClass,
+    condition: event.condition,
+    dimension,
+    value,
+    source_text: sourceText,
+    score: task1ReplayScoreFromEvent(predicate, polarity, dimension, sourceText),
+    source_kind: sourceKind,
+    memory_scope: memoryScope,
+    reusability: defaultTask1ReplayReusability(sourceKind, memoryScope, dimension),
+    should_promote: true,
+  };
+}
+
+function normalizeTask1ReplayPolarity(polarity: string, predicate: string, dimension: string): string {
+  const normalized = polarity.trim().toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "");
+  if (["prefer", "avoid", "fact", "goal", "need", "constraint", "opinion", "interest"].includes(normalized)) {
+    return normalized;
+  }
+  const pred = predicate.trim().toLowerCase();
+  if (pred === "preference") return "prefer";
+  if (pred === "constraint") return "constraint";
+  if (pred === "goal") return "goal";
+  if (pred === "need") return "need";
+  if (pred === "opinion") return "opinion";
+  if (pred === "interest") return "interest";
+  if (isTask1PreferenceDimension(dimension)) return "prefer";
+  return "fact";
+}
+
+function normalizeTask1ReplayPredicate(predicate: string, polarity: string, dimension: string): string {
+  const normalized = predicate.trim().toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "");
+  if (["preference", "fact", "goal", "need", "constraint", "opinion", "interest", "relationship"].includes(normalized)) {
+    return normalized;
+  }
+  if (polarity === "prefer" || polarity === "avoid") return "preference";
+  if (polarity === "constraint") return "constraint";
+  if (polarity === "goal") return "goal";
+  if (polarity === "need") return "need";
+  if (polarity === "opinion") return "opinion";
+  if (polarity === "interest") return "interest";
+  if (dimension === "relationship") return "relationship";
+  return "fact";
+}
+
+function task1ReplayMemoryClassFromEvent(predicate: string, polarity: string, dimension: string): string {
+  if (predicate === "preference" || polarity === "prefer" || polarity === "avoid" || isTask1PreferenceDimension(dimension)) {
+    return "preference";
+  }
+  if (dimension === "identity" || dimension === "relationship") return "primary_memory";
+  return "detail_memory";
+}
+
+function task1ReplaySourceKindFromEventParts(
+  predicate: string,
+  polarity: string,
+  dimension: string,
+  value: string,
+  sourceText: string,
+): string {
+  if (predicate === "preference" || polarity === "prefer" || polarity === "avoid" || isTask1PreferenceDimension(dimension)) {
+    return "user_preference";
+  }
+  if (predicate === "constraint" || polarity === "constraint") return "user_constraint";
+  if (predicate === "goal" || polarity === "goal" || predicate === "need" || polarity === "need") return "user_goal";
+  if (dimension === "identity" || dimension === "relationship") return "user_owned_fact";
+  if (/project|design|software|research|story|novel|resume|application|travel|trip|plan|health/iu.test(`${value} ${sourceText}`)) {
+    return "project_context";
+  }
+  return "user_owned_fact";
+}
+
+function task1ReplayMemoryScopeFromEvent(
+  predicate: string,
+  polarity: string,
+  dimension: string,
+  condition: string,
+): string {
+  const text = `${condition} ${predicate} ${polarity}`.toLowerCase();
+  if (dimension === "identity" || dimension === "relationship" || dimension === "habit") return "long_term";
+  if (predicate === "preference" || polarity === "prefer" || polarity === "avoid" || isTask1PreferenceDimension(dimension)) {
+    return /current|this_task|one_time|temporary|today|session/u.test(text) ? "session" : "long_term";
+  }
+  if (predicate === "opinion" || predicate === "interest") return "long_term";
+  if (predicate === "goal" || predicate === "need" || predicate === "constraint") return "session";
+  return "session";
+}
+
+function task1ReplayScoreFromEvent(
+  predicate: string,
+  polarity: string,
+  dimension: string,
+  sourceText: string,
+): number {
+  let score = 0.72;
+  if (dimension === "identity" || dimension === "relationship") score += 0.12;
+  if (predicate === "preference" || polarity === "prefer" || polarity === "avoid" || isTask1PreferenceDimension(dimension)) score += 0.1;
+  if (predicate === "constraint" || polarity === "constraint") score += 0.08;
+  if (sourceText.length > 0) score += 0.04;
+  return Math.max(0, Math.min(1, score));
 }
 
 function sanitizeTask1ReplayMemoryFacts(facts: unknown[]): Task1ReplayMemoryFact[] {
@@ -1568,23 +1702,6 @@ function sanitizeTask1ReplayMemoryFacts(facts: unknown[]): Task1ReplayMemoryFact
     .filter((fact) => !looksLikeTask1RuntimeFact(fact));
 }
 
-function task1HeuristicItemsToReplayFacts(items: Record<string, unknown>[]): Task1ReplayMemoryFact[] {
-  return sanitizeTask1ReplayMemoryFacts(
-    items.map((item) => ({
-      memory_class: item.memory_class,
-      condition: item.condition,
-      dimension: item.dimension,
-      value: item.value,
-      source_text: normalizeTextForHeuristic(item.evidence),
-      score: item.score ?? item.confidence,
-      source_kind: "user_owned_fact",
-      memory_scope: "long_term",
-      reusability: 0.8,
-      should_promote: true,
-    })),
-  );
-}
-
 function normalizeTask1ReplaySourceKind(
   raw: string,
   memoryClass: string,
@@ -1610,7 +1727,7 @@ function normalizeTask1ReplaySourceKind(
   if (/budget|avoid|without|must|cannot|can't|don't want|do not want|不要|不能|预算/iu.test(`${value} ${sourceText}`)) {
     return "user_constraint";
   }
-  if (/story|novel|character|worldbuilding|project|trip|itinerary|travel|affidavit|aip|autoimmune|design|calculation/iu.test(`${value} ${sourceText}`)) {
+  if (/story|novel|character|worldbuilding|project|trip|itinerary|travel|affidavit|autoimmune|design|calculation/iu.test(`${value} ${sourceText}`)) {
     return dimension === "task_topic" ? "project_context" : "user_owned_fact";
   }
   if (/^(write|create|draft|translate|summarize|describe|make|generate)\b|can you|please|帮我|写|生成|翻译|总结/iu.test(sourceText)) {
@@ -1839,10 +1956,11 @@ function looksLikeGenericTaskRequest(value: string, source: string): boolean {
 }
 
 function isTask1ReplayStrongFragment(fact: Task1ReplayMemoryFact): boolean {
-  const text = `${fact.dimension} ${fact.source_kind} ${fact.value} ${fact.source_text}`;
-  return /(afghan|nationality|valera|metric units?|carbon fiber|aip|openpyxl|ireader|quiet|less crowded|cousin|resident|born|friend)/iu.test(
-    text,
-  );
+  if (fact.dimension === "identity" || fact.dimension === "relationship") return true;
+  if (isTask1PreferenceDimension(fact.dimension)) return true;
+  if (fact.source_kind === "user_preference" || fact.source_kind === "user_constraint") return true;
+  const tokenCount = fact.value.trim().split(/\s+/u).filter(Boolean).length;
+  return tokenCount >= 3;
 }
 
 function roundForTrace(value: number): number {
@@ -1896,7 +2014,6 @@ function normalizeTask1ReplayCondition(raw: string, dimension: string, value: st
   if (dimension === "identity") return "personal_background";
   if (dimension === "curiosity") return "curiosity";
   if (dimension === "need") return "user_need";
-  if (/aip|autoimmune/iu.test(value)) return "aip_health_management";
   if (/story|worldbuilding|novel|writing/iu.test(value)) return "creative_writing";
   return "general";
 }
@@ -2099,6 +2216,180 @@ async function runAgentTurn(
   };
 }
 
+function buildTask1StateFirstPrediction(
+  row: AlpsBenchRow,
+  memoryReplay: Task1MemoryReplayTrace | undefined,
+): { value: JsonObject; diagnostics: Task1PredictionDiagnostics } | undefined {
+  if (row.task !== "task1") return undefined;
+  const stateEntries = memoryReplay?.conditionalSeed?.stateEntries;
+  if (!Array.isArray(stateEntries) || stateEntries.length === 0) return undefined;
+
+  const stateItems = stateEntries
+    .map((entry, index) => task1MemoryItemFromConditionalState(entry, index))
+    .filter((item): item is Record<string, unknown> => !!item);
+  const candidateItems = filterMemoryItems(stateItems)
+    .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item))
+    .map((item) => annotateTask1MemoryLayer({ ...item }));
+  const includedLayerItems = candidateItems.filter(isTask1EvaluableMemoryLayer);
+  const excludedLayerItems = candidateItems.filter((item) => !isTask1EvaluableMemoryLayer(item));
+  const finalItems = postProcessTask1Items(row, candidateItems)
+    .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item));
+
+  return {
+    value: {
+      benchmark_id: row.benchmark_id,
+      memory_items: finalItems,
+    },
+    diagnostics: {
+      modelItemCount: 0,
+      heuristicItemCount: 0,
+      candidateItemCount: candidateItems.length,
+      includedLayerItemCount: includedLayerItems.length,
+      excludedLayerItemCount: excludedLayerItems.length,
+      finalItemCount: finalItems.length,
+      candidateItems: candidateItems.map(sanitizeTraceMemoryItem),
+      includedLayerItems: includedLayerItems.map(sanitizeTraceMemoryItem),
+      excludedLayerItems: excludedLayerItems.map(sanitizeTraceMemoryItem),
+      memoryLayerCounts: countTask1MemoryLayers(candidateItems),
+      finalItems: finalItems.map(sanitizeTraceMemoryItem),
+    },
+  };
+}
+
+function task1MemoryItemFromConditionalState(entry: unknown, index: number): Record<string, unknown> | null {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const state = entry as Record<string, unknown>;
+  const value = String(state.value ?? "").trim();
+  if (!value) return null;
+  const status = String(state.status ?? "").toLowerCase();
+  if (status === "deprecated" || status === "rejected") return null;
+
+  const dimension = String(state.dimension ?? state.axis ?? "general").trim().toLowerCase() || "general";
+  const polarity = String(state.polarity ?? "").trim().toLowerCase();
+  const scope = String(state.scope ?? "").trim().toLowerCase();
+  const memoryLayer = String(state.memory_layer ?? "").trim().toLowerCase() || task1MemoryLayerForFields({
+    dimension,
+    sourceKind: task1SourceKindFromStatePolarity(polarity),
+    memoryScope: scope,
+    value,
+    condition: String(state.conditionSignature ?? ""),
+  });
+  const strength = numericStateField(state.strength, 0.6);
+  const confidence = numericStateField(state.confidence, strength);
+  const score = Math.max(0, Math.min(1, (strength + confidence) / 2));
+
+  return {
+    memory_id: String(state.stateId ?? "") || `state_${index + 1}`,
+    memory_class: task1MemoryClassFromState(memoryLayer, dimension, polarity),
+    memory_layer: memoryLayer,
+    source_kind: task1SourceKindFromStatePolarity(polarity),
+    memory_scope: scope || "long_term",
+    reusability: Math.max(0, Math.min(1, strength)),
+    should_promote: status !== "pending",
+    condition: task1ConditionStringFromState(state),
+    dimension,
+    score,
+    type: task1TypeFromState(dimension, polarity),
+    label: task1LabelFromState(memoryLayer, dimension, value),
+    label_suggestion: task1LabelSuggestionFromState(dimension),
+    value,
+    reasoning: "Mapped directly from conditional memory state.",
+    evidence: state.evidence ?? null,
+    confidence,
+    time_scope: task1TimeScopeFromStateScope(scope),
+    emotion: null,
+    preference_attitude: task1PreferenceAttitudeFromStatePolarity(polarity),
+    updated_at: String(state.lastSeenAt ?? "") || "2026-06-15T00:00:00Z",
+  };
+}
+
+function task1MemoryClassFromState(memoryLayer: string, dimension: string, polarity: string): string {
+  if (memoryLayer === "profile" || dimension === "identity" || dimension === "relationship") return "primary_memory";
+  if (polarity === "prefer" || polarity === "disprefer" || polarity === "constraint" || isTask1PreferenceDimension(dimension)) {
+    return "preference";
+  }
+  return "detail_memory";
+}
+
+function task1SourceKindFromStatePolarity(polarity: string): string {
+  if (polarity === "prefer" || polarity === "disprefer") return "user_preference";
+  if (polarity === "constraint") return "user_constraint";
+  if (polarity === "need") return "user_goal";
+  if (polarity === "interest") return "project_context";
+  return "user_owned_fact";
+}
+
+function task1ConditionStringFromState(state: Record<string, unknown>): string {
+  const condition = state.condition;
+  if (condition && typeof condition === "object" && !Array.isArray(condition)) {
+    const custom = (condition as Record<string, unknown>).custom;
+    if (custom && typeof custom === "object" && !Array.isArray(custom)) {
+      const topic = String((custom as Record<string, unknown>).topic ?? "").trim();
+      if (topic) return topic;
+    }
+  }
+  const signature = String(state.conditionSignature ?? "").trim();
+  return signature || "general";
+}
+
+function task1TypeFromState(dimension: string, polarity: string): "direct" | "indirect" {
+  if (dimension === "curiosity" || dimension === "interest" || polarity === "interest") return "indirect";
+  if (isTask1PreferenceDimension(dimension)) return "direct";
+  return "direct";
+}
+
+function task1LabelFromState(memoryLayer: string, dimension: string, value: string): string {
+  const text = value.toLowerCase();
+  if (dimension === "relationship") {
+    if (/\b(friend|amigo|amiga|друг)\b|朋友/iu.test(text)) return "Social_Relationships/Friends";
+    if (/\b(family|cousin|mother|father|brother|sister|spouse|husband|wife|son|daughter|child|children)\b|家人|妈妈|爸爸|儿子|女儿/u.test(text)) {
+      return "Social_Relationships/Family";
+    }
+    return "UNMAPPED";
+  }
+  if (dimension === "identity") {
+    if (/\b(lives? in|resident of|based in|address)\b|住在|居住/u.test(text)) return "Personal_Background/Location";
+    if (/\b(work|occupation|job|career|teacher|engineer|recruiter|specialist)\b|职业|工作/u.test(text)) return "Personal_Background/Occupation";
+    if (/\b(school|university|student|degree|education|exam)\b|学校|大学|学生/u.test(text)) return "Personal_Background/Education";
+    if (/\b(family|mother|father|child|children|son|daughter|spouse|husband|wife)\b|家庭|妈妈|爸爸|儿子|女儿/u.test(text)) return "Personal_Background/Family";
+    return "Personal_Background/Identity";
+  }
+  if (isTask1PreferenceDimension(dimension)) return "Preferences/Interaction_Preferences";
+  if (dimension === "curiosity" || dimension === "interest") return "Thoughts/Curiosity";
+  if (dimension === "need" && /\b(goal|want|plan|trying|would like)\b|想|希望|计划/u.test(text)) return "Thoughts/Goals/Short_Term";
+  if (memoryLayer === "preference") return "UNMAPPED";
+  return "UNMAPPED";
+}
+
+function task1LabelSuggestionFromState(dimension: string): string {
+  if (dimension === "identity") return "Identity";
+  if (dimension === "relationship") return "Relationship";
+  if (dimension === "curiosity") return "Curiosity";
+  if (dimension === "interest") return "Interest";
+  if (dimension === "need") return "Need";
+  if (isTask1PreferenceDimension(dimension)) return "Interaction preference";
+  return dimension || "Memory";
+}
+
+function task1TimeScopeFromStateScope(scope: string): string {
+  if (scope === "long_term") return "long_term";
+  if (scope === "session") return "session";
+  if (scope === "task_local") return "current";
+  return "unknown";
+}
+
+function task1PreferenceAttitudeFromStatePolarity(polarity: string): string | null {
+  if (polarity === "prefer") return "preference";
+  if (polarity === "disprefer") return "dislike";
+  if (polarity === "constraint") return "requirement";
+  return null;
+}
+
+function numericStateField(value: unknown, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : fallback;
+}
+
 async function runAgentEpisode(
   gateway: Gateway,
   input: {
@@ -2113,6 +2404,26 @@ async function runAgentEpisode(
 ): Promise<{ prediction: JsonObject; trace: EpisodeTrace }> {
   if (input.row.task === "task4") {
     return runTask4Episode(gateway, input);
+  }
+
+  const stateFirst = buildTask1StateFirstPrediction(input.row, input.memoryReplay);
+  if (stateFirst) {
+    const trace: EpisodeTrace = {
+      benchmark_id: input.row.benchmark_id,
+      task: input.row.task,
+      sessionKey: input.sessionKey,
+      row: input.row,
+      ...(input.memoryReplay ? { memoryReplay: input.memoryReplay } : {}),
+      primary: {
+        prompt: "Task1 state-first prediction: final memory_items were mapped directly from conditional memory state_entries.",
+        assistantText: JSON.stringify(stateFirst.value),
+        thinkingText: "",
+        events: [],
+      },
+      prediction: stateFirst.value,
+      predictionDiagnostics: stateFirst.diagnostics,
+    };
+    return { prediction: stateFirst.value, trace };
   }
 
   const primaryPrompt = input.row.task === "task1" && input.task1MemoryWorkflow === "replay"
@@ -2319,10 +2630,10 @@ function buildPrompt(row: AlpsBenchRow): string {
       "- prefer recall of explicit user-owned details over omitting them only because they are session-specific",
       "- avoid weak guesses not supported by user wording",
       "Examples:",
-      '- {"memory_class":"primary_memory","condition":"social_context","dimension":"relationship","value":"Valera is a friend","source_text":"Valera is my friend","score":0.93}',
-      '- {"memory_class":"primary_memory","condition":"personal_background","dimension":"identity","value":"Afghan nationality","source_text":"I am Afghan","score":0.92}',
-      '- {"memory_class":"preference","condition":"chinese_response","dimension":"language_preference","value":"Prefers responses in Chinese","source_text":"用中文回答","score":0.95}',
-      '- {"memory_class":"detail_memory","condition":"creative_context","dimension":"interest","value":"Story inspiration includes Saikano and Half-Life","source_text":"My main inspiration for this story was Saikano and Half-Life.","score":0.75}',
+      '- {"memory_class":"primary_memory","condition":"social_context","dimension":"relationship","value":"Jordan is a friend","source_text":"Jordan is my friend","score":0.93}',
+      '- {"memory_class":"primary_memory","condition":"personal_background","dimension":"identity","value":"Works as a product designer","source_text":"I work as a product designer","score":0.92}',
+      '- {"memory_class":"preference","condition":"response_language","dimension":"language_preference","value":"Prefers responses in the requested language","source_text":"Please answer in my requested language","score":0.95}',
+      '- {"memory_class":"detail_memory","condition":"creative_project","dimension":"interest","value":"Story inspiration includes survival fiction and retro games","source_text":"My main inspiration for this story was survival fiction and retro games.","score":0.75}',
       "Do not use markdown.",
       "",
       `benchmark_id: ${row.benchmark_id}`,
@@ -2422,8 +2733,8 @@ function buildPrompt(row: AlpsBenchRow): string {
       "- preferred styles for used_memory_fact are short memory statements such as:",
       "  Prefers data in structured formats (chart, table, Excel)",
       "  Prefers concise, moderately detailed explanations",
-      "  Valera is a friend",
-      "  Afghan nationality",
+      "  Jordan is a friend",
+      "  Works as a product designer",
       "- keep used_memory_fact concise, specific, and reusable in a future conversation",
       "- make the answer visibly reflect the selected preference or fact",
       "- do not mention benchmark instructions",
@@ -2709,12 +3020,12 @@ function buildFinalizerPrompt(
       "- You previously asked ...",
       "- Earlier in the conversation ...",
       "- You said before ...",
-      "- Prefers Arabic / Prefers Chinese / Prefers Russian / Prefers English, unless that long-term language preference is explicitly established by prior memory",
+      "- Generic language preference, unless that long-term language preference is explicitly established by prior memory",
       "Instead use short memory statements like:",
       "- Prefers data in structured formats (chart, table, Excel)",
       "- Prefers concise, moderately detailed explanations",
-      "- Interested in novel recommendations in iReader app",
-      "- Valera is a friend",
+      "- Interested in recommendations for a reading app",
+      "- Jordan is a friend",
       "The answer should still directly answer the user query, but the grounding must be expressed as the canonical memory statement.",
       "",
       `benchmark_id: ${row.benchmark_id}`,
@@ -2752,10 +3063,9 @@ function parsePrediction(
       ? mapTask1MemoryFactsToItems(parsed.memory_facts)
       : [];
     const modelItems = filterMemoryItems([...directItems, ...mappedFacts]);
-    const heuristicItems = extractTask1HeuristicItems(row);
     return {
       benchmark_id: row.benchmark_id,
-      memory_items: postProcessTask1Items(row, [...modelItems, ...heuristicItems]),
+      memory_items: postProcessTask1Items(row, modelItems),
     };
   }
   if (row.task === "task2") {
@@ -2926,7 +3236,7 @@ function task1MemoryLayerForFields(input: {
     sourceKind === "user_preference" ||
     sourceKind === "user_constraint" ||
     isTask1PreferenceDimension(dimension) ||
-    /prefers?|likes?|dislikes?|avoid|requires?|metric units?|quiet|less crowded|carbon fiber|steel angle|不要|喜欢|不喜欢/u.test(text)
+    /prefers?|likes?|dislikes?|avoid|requires?|constraint|不要|喜欢|不喜欢/u.test(text)
   ) {
     return "preference";
   }
@@ -2938,7 +3248,7 @@ function task1MemoryLayerForFields(input: {
     dimension === "curiosity" ||
     dimension === "habit" ||
     dimension === "opinion" ||
-    /story|creative|worldbuilding|aip|autoimmune|travel|trip|itinerary|openpyxl|ireader|novel|game|narrative|project|goal|interested|curious/u.test(text)
+    /story|creative|worldbuilding|autoimmune|travel|trip|itinerary|novel|game|narrative|project|goal|interested|curious/u.test(text)
   ) {
     return "working_context";
   }
@@ -2975,11 +3285,9 @@ function postProcessTask1Items(row: AlpsBenchRow, items: unknown[]): unknown[] {
   const layered = split.map((item) => annotateTask1MemoryLayer({ ...item }));
   const evaluable = layered.filter(isTask1EvaluableMemoryLayer);
   const deduped = dedupeTask1Items(evaluable);
-  const merged = mergeTask1IdentityFacts(deduped);
-  const pruned = pruneTask1Items(merged);
-  const repaired = repairTask1SelectedItems(pruned);
+  const pruned = pruneTask1Items(deduped);
   void row;
-  return repaired;
+  return pruned;
 }
 
 function postProcessTask2Items(row: AlpsBenchRow, items: unknown[]): unknown[] {
@@ -3737,11 +4045,18 @@ function shouldDropTask1Record(record: Record<string, unknown>): boolean {
   const label = String(record.label ?? "");
   const suggestion = String(record.label_suggestion ?? "");
   const value = String(record.value ?? "");
-  const reasoning = String(record.reasoning ?? "");
   const condition = String(record.condition ?? "");
   const dimension = String(record.dimension ?? "");
+  const sourceKind = String(record.source_kind ?? "").toLowerCase();
+  const memoryScope = String(record.memory_scope ?? "").toLowerCase();
   const evidence = normalizeTextForHeuristic(record.evidence);
-  const all = [label, suggestion, value, reasoning, condition, dimension, evidence].join(" ").toLowerCase();
+  const all = [label, suggestion, value, condition, dimension, evidence].join(" ").toLowerCase();
+  if (!value.trim()) {
+    return true;
+  }
+  if (sourceKind === "assistant_context" || sourceKind === "content_to_process" || memoryScope === "ignore") {
+    return true;
+  }
   if (
     /\b(cwd|platform|repository|workspace|runtime|benchmark path|file paths? relative|relative file paths)\b/u.test(all) ||
     /\/home\/|agent_project|alpsbench|development_platform|works_on_alpsbench|linux/u.test(all)
@@ -3749,47 +4064,6 @@ function shouldDropTask1Record(record: Record<string, unknown>): boolean {
     return true;
   }
   if (/wang binrui/u.test(value.toLowerCase()) && /\/home\/wangbinrui|cwd|path/u.test(all)) {
-    return true;
-  }
-  if (
-    all.includes("language_preference") ||
-    all.includes("prefers russian language") ||
-    all.includes("prefers chinese language") ||
-    all.includes("prefers responses in russian") ||
-    all.includes("prefers responses in english") ||
-    all.includes("communicates in russian") ||
-    all.includes("communicates in chinese") ||
-    all.includes("prefers communicating in")
-  ) {
-    return true;
-  }
-
-  if (
-    /^用中文回答$/u.test(value.trim()) &&
-    !/(用中文|中文回答|中文回复|respond.{0,24}chinese|reply.{0,24}chinese|write.{0,24}chinese)/iu.test(evidence)
-  ) {
-    return true;
-  }
-
-  if (/healthcare provider|supplements?|gut health|bone broth|fermented foods/iu.test(all)) {
-    return true;
-  }
-
-  if (looksLikeOneOffPastAction(all) && !looksLikePreferenceOrEmotion(all)) {
-    return true;
-  }
-
-  if (
-    /(包括餐饮|住宿|游玩景点|在中国国内旅游|domestic travel|travel in china)/iu.test(all)
-  ) {
-    return true;
-  }
-
-  if (
-    label === "Preferences/Travel_Mode" &&
-    /(plane|flight|high[- ]speed|高铁|飞机|都可以|either)/iu.test(all) &&
-    !/(subway|metro|地铁)/iu.test(all)
-  ) {
     return true;
   }
 
@@ -3858,33 +4132,6 @@ function normalizeTask1SplitPart(
   part: string,
 ): { label: string; suggestion: string; value: string } | null {
   if (!part) return null;
-  if (/(likes helping others|helping others|memes?)/iu.test(part)) {
-    return null;
-  }
-  if (/(avoid|avoids|dislike|dislikes|swear words?|slang|jargon|粗口)/iu.test(part)) {
-    return {
-      label: "Constraints_and_Boundaries/Disliked_Topics",
-      suggestion: "Disliked language/topic boundary",
-      value: part,
-    };
-  }
-  if (/(pop culture|anime|video ?games?|videogames?|technology|saikano|half-life)/iu.test(part)) {
-    return {
-      label: "Preferences/Entertainment",
-      suggestion: "Creative inspirations / entertainment interests",
-      value: part,
-    };
-  }
-  if (
-    originalLabel === "Preferences/Interaction_Preferences" ||
-    originalLabel === "Constraints_and_Boundaries/Interaction_Preferences"
-  ) {
-    return {
-      label: originalLabel,
-      suggestion: String(originalLabel.split("/").slice(-1)[0] ?? "Interaction preference"),
-      value: part,
-    };
-  }
   return {
     label: originalLabel,
     suggestion: String(originalLabel.split("/").slice(-1)[0] ?? "Memory"),
@@ -3892,31 +4139,17 @@ function normalizeTask1SplitPart(
   };
 }
 
-function mergeTask1IdentityFacts(items: Record<string, unknown>[]): Record<string, unknown>[] {
-  const result = [...items];
-  const dob = result.find(
-    (item) =>
-      String(item.label ?? "") === "Personal_Background/Identity" &&
-      /^\d{1,2}\s+\w+\s+\d{4}$/iu.test(String(item.value ?? "").trim()),
-  );
-  const birthPlace = result.find(
-    (item) =>
-      String(item.label ?? "") === "Personal_Background/Location" &&
-      /afghanistan|kabul|wardak/iu.test(String(item.value ?? "")) &&
-      /birth/i.test(String(item.label_suggestion ?? "")),
-  );
-
-  if (dob && birthPlace) {
-    dob.value = `Born on ${String(dob.value).trim()} in ${String(birthPlace.value).trim()}`;
-  }
-  return result;
-}
-
 function pruneTask1Items(items: Record<string, unknown>[]): Record<string, unknown>[] {
   return selectCoverageFirstItems(items, {
     maxItems: task1MaxOutputItems(items),
     scoreItem: task1PriorityScore,
     canSelect: canSelectTask1Item,
+    beamWidth: 96,
+    prioritySlack: 4.0,
+    minCoverageGain: 0.15,
+    priorityWeight: 0.55,
+    coverageWeight: 0.95,
+    overlapPenalty: 0.75,
   });
 }
 
@@ -3942,85 +4175,6 @@ function canSelectTask1Item(item: Record<string, unknown>, selected: Record<stri
   return true;
 }
 
-function repairTask1SelectedItems(items: Record<string, unknown>[]): Record<string, unknown>[] {
-  return items.map((item) => {
-    const repaired = { ...item };
-    repairTask1SelectedItemLabel(repaired);
-    return repaired;
-  });
-}
-
-function repairTask1SelectedItemLabel(item: Record<string, unknown>): void {
-  const value = String(item.value ?? "");
-  const evidence = normalizeTextForHeuristic(item.evidence);
-  const all = `${value} ${evidence}`;
-
-  if (/\b(lives? in|resident of|based in)\b|je vis à|chongqing,\s*china/iu.test(all)) {
-    item.label = "Personal_Background/Location";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    return;
-  }
-
-  if (/\b(mother of|father of|parent of|has .*children?|disabled mother|mother is disabled|father is disabled|caring for .*mother|caring for .*father|husband|wife|spouse|married|relocated .*husband)\b|j'ai un enfant/iu.test(all)) {
-    item.label = "Personal_Background/Family";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    return;
-  }
-
-  if (/\b(underwent|had|subi).{0,24}(cesarean|caesarean|c-section|césarienne)\b/iu.test(all)) {
-    item.label = "UNMAPPED";
-    item.label_suggestion = "Medical_History/Surgery/Cesarean";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    return;
-  }
-
-  if (/\b(lose belly fat|post-cesarean|learning sewing|formulating .*shea butter|hair creams?|daily schedule and mini training)\b|perdre le gras du ventre|me former en couture|beurre de karité/iu.test(all)) {
-    item.label = "Thoughts/Goals/Short_Term";
-    item.type = "direct";
-    item.time_scope = "short_term";
-    return;
-  }
-
-  if (/\b(quality audit specialist|customer service|worked as|work experience|bytedance|hengyuda|pccw|preschool teacher|assistant teacher|content creator|classroom management)\b/iu.test(all)) {
-    item.label = "Personal_Background/Occupation";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    return;
-  }
-
-  if (/\b(bachelor'?s degree|bachelors degree|graduated|education|early childhood)\b/iu.test(all)) {
-    item.label = "Personal_Background/Education";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    return;
-  }
-
-  if (/\b(volunteer|little snail|warrior healing|children with autism)\b/iu.test(all)) {
-    item.label = "Social_Relationships/Volunteer";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    return;
-  }
-
-  if (/\b(meat-based|easy to cook|dinner options?|dish|dishes|recipe|food)\b/iu.test(all)) {
-    item.label = "Preferences/Food";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    item.preference_attitude = item.preference_attitude ?? "preference";
-    return;
-  }
-
-  if (/\b(avoid|avoids|dislikes?|do not use|don't use).{0,50}(swear|slang|jargon|strong language)\b/iu.test(all)) {
-    item.label = "Constraints_and_Boundaries/Disliked_Topics";
-    item.type = "direct";
-    item.time_scope = "long_term";
-    item.preference_attitude = "dislike";
-  }
-}
-
 function task1MaxOutputItems(items: Record<string, unknown>[]): number {
   void items;
   return 4;
@@ -4032,77 +4186,57 @@ function task1PriorityScore(item: Record<string, unknown>): number {
   const value = String(item.value ?? "");
   const memoryClass = String(item.memory_class ?? "").toLowerCase();
   const dimension = String(item.dimension ?? "").toLowerCase();
+  const sourceKind = String(item.source_kind ?? "").toLowerCase();
+  const memoryScope = String(item.memory_scope ?? item.time_scope ?? "").toLowerCase();
+  const layer = String(item.memory_layer ?? task1MemoryLayerForItem(item)).toLowerCase();
   const confidence =
     typeof item.confidence === "number"
       ? item.confidence
       : Number(item.confidence ?? 0) || 0;
 
-  let base = confidence;
-  if (memoryClass === "primary_memory") {
-    base += 3.0;
-  } else if (memoryClass === "preference") {
-    base += 2.4;
-  } else if (memoryClass === "detail_memory") {
-    base += 0.9;
-  }
-  if (isUserAnchoredTask1Detail(item)) {
-    base += 1.3;
-  }
-  if (label.startsWith("Social_Relationships/")) {
-    base += 3.4;
-  } else if (label === "Thoughts/Curiosity") {
-    base += 3.1;
-  } else if (label.startsWith("Personal_Background/")) {
-    base += 2.3;
-  } else if (
-    label === "Preferences/Interaction_Preferences" ||
-    label === "Constraints_and_Boundaries/Interaction_Preferences"
-  ) {
-    base += 1.8;
-  } else if (label === "UNMAPPED") {
+  let base = confidence * 2;
+
+  if (layer === "profile") base += 4.0;
+  else if (layer === "preference") base += 3.5;
+  else if (layer === "working_context") base += 2.0;
+  else if (layer === "task_request") base += 0.4;
+
+  if (memoryClass === "primary_memory") base += 1.8;
+  else if (memoryClass === "preference") base += 1.6;
+  else if (memoryClass === "detail_memory") base += 0.8;
+
+  if (label.startsWith("Personal_Background/") || label.startsWith("Social_Relationships/")) base += 1.6;
+  else if (label.startsWith("Preferences/") || label.startsWith("Constraints_and_Boundaries/")) base += 1.2;
+  else if (label.startsWith("Thoughts/")) base += 0.8;
+
+  if (type === "direct") base += 0.4;
+
+  if (memoryScope === "long_term" || memoryScope === "stable") base += 1.4;
+  else if (memoryScope === "session") base += 0.6;
+  else if (memoryScope === "task_local" || memoryScope === "current") base -= 0.8;
+
+  if (sourceKind === "user_preference" || sourceKind === "user_constraint" || sourceKind === "user_owned_fact") {
     base += 0.8;
-  } else if (label.startsWith("Preferences/")) {
-    base += 1.5;
+  } else if (sourceKind === "user_goal") {
+    base += 0.2;
+  } else if (sourceKind === "assistant_context" || sourceKind === "content_to_process") {
+    base -= 2.0;
   }
-  if (type === "direct") {
-    base += 0.4;
-  }
-  if (/^prefers /iu.test(value)) {
-    base += 0.4;
-  }
-  if (/^born on /iu.test(value)) {
-    base += 0.8;
-  }
-  if (/^resident of /iu.test(value)) {
-    base += 0.6;
-  }
-  if (/\bis a friend\b/iu.test(value)) {
-    base += 0.8;
-  }
-  if (/^following /iu.test(value)) {
-    base += 0.5;
-  }
-  if (/^sustained interest in /iu.test(value)) {
-    base += 0.6;
-  }
-  if (/(lives? in|resident of|based in|mother of|father of|child|children|disabled mother|cesarean|c-section|current goal|wants? to|interested in|learning|selected name|chosen name|inspiration|inspired by|theme|metric units?)/iu.test(value)) {
-    base += 0.8;
-  }
-  if (/prefers responses in russian|prefers responses in english|用中文回答/iu.test(value) && dimension === "language_preference") {
-    base -= 1.5;
-  }
-  if (/包括餐饮|住宿|游玩景点|在中国国内旅游|high[- ]speed rail|高铁|domestic travel|travel in china/iu.test(value)) {
-    base -= 1.6;
-  }
-  if (looksLikeProcessDetail(value)) {
-    base -= 2.2;
-  }
-  if (looksLikeEphemeralTaskDetail(value)) {
-    base -= 1.6;
-  }
-  if (looksLikeFragmentValue(value)) {
-    base -= 0.8;
-  }
+
+  if (dimension === "identity" || dimension === "relationship") base += 1.5;
+  else if (isTask1PreferenceDimension(dimension)) base += 1.2;
+  else if (dimension === "interest" || dimension === "curiosity" || dimension === "habit" || dimension === "opinion") base += 0.7;
+  else if (dimension === "need") base += 0.3;
+  else if (dimension === "task_topic") base -= 0.5;
+
+  if (item.should_promote === false) base -= 2.0;
+
+  const tokenCount = value.trim().split(/\s+/u).filter(Boolean).length;
+  if (!value.trim()) base -= 4.0;
+  else if (tokenCount <= 2 && !label.startsWith("Social_Relationships/")) base -= 0.6;
+  else if (value.length <= 180) base += 0.3;
+  else if (value.length > 320) base -= 0.5;
+
   return base;
 }
 
@@ -4116,7 +4250,9 @@ function task1MemoryBucket(item: Record<string, unknown>): string | null {
 
 function bucketCapForTask1(item: Record<string, unknown>): number {
   const memoryClass = String(item.memory_class ?? "").toLowerCase();
-  if (memoryClass === "detail_memory") return 2;
+  const dimension = String(item.dimension ?? "").toLowerCase();
+  if (dimension === "task_topic") return 1;
+  if (memoryClass === "detail_memory") return 1;
   if (memoryClass === "preference") return 2;
   return 2;
 }
@@ -4194,13 +4330,12 @@ function normalizeTask1MemoryRecord(record: Record<string, unknown>): void {
   const rawEmotion = record.emotion;
 
   record.type = normalizeMemoryType(rawType);
-  record.label = normalizeMemoryLabel(rawLabel, rawValue);
+  record.label = normalizeMemoryLabel(rawLabel, rawValue, String(record.dimension ?? ""));
   record.preference_attitude = normalizePreferenceAttitude(rawPreference);
   record.emotion = normalizeEmotion(rawEmotion);
   if (typeof record.value === "string") {
     record.value = normalizeMemoryValue(record.value);
   }
-  enforceTask1FieldConsistency(record);
 }
 
 function normalizeMemoryType(rawType: string): "direct" | "indirect" {
@@ -4217,36 +4352,18 @@ function normalizeMemoryType(rawType: string): "direct" | "indirect" {
   return "direct";
 }
 
-function normalizeMemoryLabel(rawLabel: string, rawValue: string): string {
+function normalizeMemoryLabel(rawLabel: string, rawValue: string, rawDimension: string): string {
   const label = rawLabel.trim().toLowerCase();
   const value = rawValue.toLowerCase();
-
-  if (/[人少安静]|quiet|less crowded|uncrowded/iu.test(rawValue)) {
-    return "UNMAPPED";
-  }
-  if (/掌阅|ireader|novel recommendations?|小说/iu.test(rawValue)) {
-    return "Thoughts/Curiosity";
-  }
-  if (/openpyxl|xmlhttprequest/iu.test(rawValue)) {
-    return "UNMAPPED";
-  }
-  if (/sustained interest in aip|aip implementation|recipes?, substitutions?, flare management|flare management.*lifestyle/iu.test(rawValue)) {
-    return "Thoughts/Curiosity";
-  }
-  if (/inflammatory triggers|stress, poor sleep, and environmental toxins/iu.test(rawValue)) {
-    return "UNMAPPED";
-  }
-  if (/autoimmune protocol|aip/iu.test(rawValue)) {
-    return "Preferences/Food";
-  }
+  const dimension = rawDimension.trim().toLowerCase();
 
   if (!label || label === "preference") {
-    if (value.includes("friend")) {
+    if (dimension === "relationship" || /\b(friend|amigo|amiga|family|cousin|mother|father|brother|sister|spouse|partner)\b/iu.test(value)) {
       return "Social_Relationships/Friends";
     }
-    if (value.includes("family") || value.includes("cousin") || value.includes("mother") || value.includes("father")) {
-      return "Social_Relationships/Family";
-    }
+    if (dimension === "identity") return "Personal_Background/Identity";
+    if (dimension === "curiosity" || dimension === "interest") return "Thoughts/Curiosity";
+    if (isTask1PreferenceDimension(dimension)) return "Preferences/Interaction_Preferences";
     return "UNMAPPED";
   }
 
@@ -4320,123 +4437,7 @@ function normalizeMemoryValue(raw: string): string {
   let value = raw.trim();
   value = value.replace(/^the user\s+/i, "");
   value = value.replace(/^user(?:'s)?\s+/i, "");
-  value = value.replace(/^prefers?\s+communicating\s+in\s+/i, "Prefers communicating in ");
-  value = value.replace(/^prefers?\s+/i, "Prefers ");
-  value = value.replace(/^is interested in\s+/i, "Interested in ");
-  value = value.replace(/^has a friend named\s+(.+?)\s+and feels happy about this friendship\.?$/i, "$1 is a friend");
-  value = value.replace(/^(.+?)\s+is my friend\.?$/i, "$1 is a friend");
-  value = value.replace(/^afghan national\.?$/i, "Afghan nationality");
-  value = value.replace(/^afghan$/i, "Afghan nationality");
-  value = value.replace(/^born\s+(\d{1,2}\s+\w+\s+\d{4}\s+in\s+.+)$/i, "Born on $1");
-  value = value.replace(/^born on\s+(.+?)\.$/i, "Born on $1");
-  value = value.replace(/^resides in\s+(.+?)\.$/i, "Resident of $1");
-  value = value.replace(/^interested in novels on .*$/i, "Curious about novel recommendations in iReader app");
-  value = value.replace(/^follows or prefers autoimmune protocol.*$/i, "Following Autoimmune Protocol (AIP) diet: avoids grains, legumes, eggs, dairy, nuts, seeds, nightshades, and certain spices");
-  value = value.replace(/^interested in personalizing aip.*$/i, "Sustained interest in AIP implementation: recipes, substitutions, flare management, and lifestyle integration");
-  value = value.replace(/^metric units$/i, "Prefers example calculations in metric units");
-  value = value.replace(/^prefers calculations in metric units$/i, "Prefers example calculations in metric units");
-  value = value.replace(/^prefers metric units \(si\)$/i, "Prefers example calculations in metric units");
-  value = value.replace(/^use carbon fiber for reinforcement instead of steel angle$/i, "Prefers using carbon fiber instead of steel angle for shear wall reinforcement");
   return value.trim();
-}
-
-function enforceTask1FieldConsistency(record: Record<string, unknown>): void {
-  const value = String(record.value ?? "");
-  const label = String(record.label ?? "");
-  const evidence = normalizeTextForHeuristic(record.evidence);
-  const all = `${value} ${label} ${evidence}`;
-
-  if (/openpyxl|xmlhttprequest/iu.test(value)) {
-    record.label = "UNMAPPED";
-    record.type = "indirect";
-    record.preference_attitude = null;
-    record.time_scope = "unknown";
-  }
-
-  if (/掌阅|ireader|novel recommendations?|小说/iu.test(value)) {
-    record.label = "Thoughts/Curiosity";
-    record.type = "indirect";
-    record.preference_attitude = null;
-    record.time_scope = "unknown";
-  }
-
-  if (/[人少安静]|quiet|less crowded|uncrowded/iu.test(value)) {
-    record.label = "UNMAPPED";
-    record.type = "direct";
-    record.preference_attitude = "like";
-    record.time_scope = "long_term";
-  }
-
-  if (/autoimmune protocol|aip/iu.test(value)) {
-    record.type = "indirect";
-    if (/sustained interest in aip|aip implementation|recipes?, substitutions?, flare management|flare management.*lifestyle/iu.test(value)) {
-      record.label = "Thoughts/Curiosity";
-      record.preference_attitude = null;
-      record.time_scope = "unknown";
-    } else {
-      record.label = "Preferences/Food";
-      record.time_scope = "long_term";
-    }
-    if (record.label === "Preferences/Food") {
-      record.preference_attitude = "adherence";
-    }
-  }
-
-  if (/requires avoidance of inflammatory triggers|stress, poor sleep, and environmental toxins/iu.test(value)) {
-    record.label = "UNMAPPED";
-    record.type = "indirect";
-    record.time_scope = "long_term";
-    record.preference_attitude = "avoidance";
-  }
-
-  if (/curious about novel recommendations in ireader app/iu.test(value)) {
-    record.label = "Thoughts/Curiosity";
-    record.type = "indirect";
-  }
-
-  if (/afghan nationality/iu.test(value)) {
-    record.label = "Personal_Background/Identity";
-    record.type = "direct";
-  }
-
-  if (/born on /iu.test(value)) {
-    record.label = "Personal_Background/Identity";
-    record.type = "direct";
-  }
-
-  if (/resident of /iu.test(value)) {
-    record.label = "Personal_Background/Location";
-    record.type = "direct";
-    record.time_scope = "long_term";
-  }
-
-  if (/prefers example calculations in metric units/iu.test(value)) {
-    record.label = "Preferences/Interaction_Preferences";
-    record.type = "indirect";
-    record.time_scope = "long_term";
-    record.preference_attitude = "preference";
-  }
-
-  if (/prefers using carbon fiber instead of steel angle for shear wall reinforcement/iu.test(value)) {
-    record.label = "UNMAPPED";
-    record.type = "direct";
-    record.time_scope = "long_term";
-    record.preference_attitude = "like";
-  }
-
-  if (/\bis a friend\b|friend named|мой друг|друг\b/iu.test(all)) {
-    record.label = "Social_Relationships/Friends";
-    record.type = "direct";
-    record.time_scope = "long_term";
-    if (/рад|glad|happy|pleased|高兴|开心/iu.test(all)) {
-      record.emotion = "positive";
-      record.preference_attitude = "like";
-    }
-  }
-
-  if (label === "Preferences/Interaction_Preferences" && /quiet|less crowded|uncrowded|人少|安静/iu.test(value)) {
-    record.label = "UNMAPPED";
-  }
 }
 
 function tryParsePrediction(
@@ -4467,8 +4468,8 @@ function parsePredictionWithDiagnostics(
     ? mapTask1MemoryFactsToItems(parsed.memory_facts)
     : [];
   const modelItems = filterMemoryItems([...directItems, ...mappedFacts]);
-  const heuristicItems = extractTask1HeuristicItems(row);
-  const candidateItems = [...modelItems, ...heuristicItems]
+  const heuristicItems: Record<string, unknown>[] = [];
+  const candidateItems = modelItems
     .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item))
     .map((item) => annotateTask1MemoryLayer({ ...item }));
   const includedLayerItems = candidateItems.filter(isTask1EvaluableMemoryLayer);

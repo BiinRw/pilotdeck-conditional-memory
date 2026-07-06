@@ -61,29 +61,20 @@ function inferTask1Label(memoryClass: string, memoryKind: string, dimension: str
   }
   if (memoryKind === "curiosity" || dimension === "curiosity") return "Thoughts/Curiosity";
   if (memoryKind === "interaction_preference" || hasAny(dimension, [/interaction_preference/iu, /language_preference/iu, /response_style/iu, /format_preference/iu, /wording_preference/iu])) {
-    if (hasAny(text, [/high[- ]?speed rail/iu, /subway/iu, /地铁|高铁/u])) return "Preferences/Travel_Mode";
     return "Preferences/Interaction_Preferences";
   }
   if (memoryKind === "interest") {
-    if (hasAny(text, [/novel|book|reading|iReader|掌阅|小说/u])) return "Preferences/Reading";
-    if (hasAny(text, [/anime|music|movie|game|travel|food|dessert/iu, /动漫|音乐|电影|游戏|旅游|美食/u])) return "Preferences/Entertainment";
-    if (hasAny(text, [/openpyxl|xmlhttprequest/iu])) return "UNMAPPED";
-    if (hasAny(text, [/api|python|tool|library|functionality|design/iu])) return "Thoughts/Curiosity";
-    return "UNMAPPED";
+    if (hasAny(text, [/book|reading|novel|小说|阅读/u])) return "Preferences/Reading";
+    if (hasAny(text, [/music|movie|game|travel|food|dessert|动漫|音乐|电影|游戏|旅游|美食/iu])) return "Preferences/Entertainment";
+    return "Thoughts/Curiosity";
   }
   if (memoryKind === "need") {
-    if (hasAny(text, [/grain|dairy|egg|nuts?|legume|nightshade|diet|AIP/iu, /谷物|乳制品|鸡蛋|坚果/u])) return "Preferences/Food";
-    if (hasAny(text, [/stress|sleep|toxin|environmental/iu])) return "UNMAPPED";
     if (hasAny(text, [/goal|want to|plan to|想要|希望/u])) return "Thoughts/Goals/Short_Term";
     return "UNMAPPED";
   }
-  if (memoryKind === "habit") {
-    if (hasAny(text, [/diary|tracking|monitor|记录/u])) return "UNMAPPED";
-    return "UNMAPPED";
-  }
+  if (memoryKind === "habit") return "UNMAPPED";
   if (memoryKind === "opinion") return "UNMAPPED";
   if (memoryKind === "preference") {
-    if (hasAny(text, [/carbon fiber|steel angle|metric unit|材料/u])) return "UNMAPPED";
     if (hasAny(text, [/dislike|avoid|不喜欢|避免/u])) return "Constraints_and_Boundaries/Disliked_Topics";
     return "UNMAPPED";
   }
@@ -95,10 +86,10 @@ function inferTask1Type(memoryClass: string, memoryKind: string, dimension: stri
   if (memoryClass === "primary_memory" && (memoryKind === "relationship" || memoryKind === "identity")) return "direct";
   if (memoryKind === "curiosity") return "indirect";
   if (memoryKind === "relationship" || memoryKind === "identity") return "direct";
-  if (hasAny(text, [/openpyxl|xmlhttprequest|api|python|tool|library|functionality|how.*work|how.*works/iu])) {
+  if (hasAny(text, [/api|code|program|python|tool|library|functionality|how.*work|how.*works/iu])) {
     return "indirect";
   }
-  if (hasAny(text, [/\bi prefer\b/iu, /\bi like\b/iu, /\bi want\b/iu, /喜欢|想要|请用|用中文回答/u])) return "direct";
+  if (hasAny(text, [/\bi prefer\b/iu, /\bi like\b/iu, /\bi want\b/iu, /喜欢|想要|请用/u])) return "direct";
   if (hasAny(text, [/\?/, /describe|explain|opishi|опиши|как/u, /recommend|推荐/u])) return "indirect";
   if (hasAny(dimension, [/response_style|format_preference|wording_preference|interaction_preference/iu])) return "indirect";
   if (hasAny(dimension, [/language_preference/iu])) return "direct";
@@ -110,8 +101,7 @@ function inferTask1Suggestion(label: string, memoryClass: string, memoryKind: st
   if (memoryClass === "primary_memory" && label === "UNMAPPED") return "Primary memory";
   if (memoryClass === "detail_memory" && label === "UNMAPPED") return "Detail memory";
   if (label === "UNMAPPED" && memoryKind === "curiosity") return "technical/learning_interest";
-  if (label === "UNMAPPED" && dimension === "dietary_restriction") return "Health/AIP/NonFood_Triggers";
-  if (label === "UNMAPPED" && memoryKind === "preference") return "Technical/Reinforcement_Material_Preference";
+  if (label === "UNMAPPED" && dimension) return dimension;
   if (label === "Preferences/Interaction_Preferences") return "Interaction preference";
   if (label === "Thoughts/Curiosity") return "Curiosity";
   if (label === "Personal_Background/Identity") return "Identity";
@@ -134,73 +124,33 @@ function inferTask1PreferenceAttitude(memoryKind: string, value: string, sourceT
   if (hasAny(text, [/dislike|avoid|don't want|不喜欢|避免/u])) return "dislike";
   if (hasAny(text, [/like|喜欢|很高兴/u])) return "like";
   if (memoryKind === "preference" || memoryKind === "interaction_preference") return "preference";
-  if (hasAny(text, [/AIP|avoid grains|diet/iu])) return "adherence";
   return null;
 }
 
 function canonicalizeTask1Value(memoryKind: string, dimension: string, value: string, sourceText: string, condition: string): string {
   const raw = value || sourceText;
-  if (memoryKind === "relationship" && /\bдруг\b|friend|朋友|amig[oa]/u.test(`${value} ${sourceText}`)) {
-    if (/valera|валера/iu.test(`${value} ${sourceText}`)) return "Valera is a friend";
-    return "User mentions a friend";
+  const text = `${value} ${sourceText}`;
+  if (memoryKind === "relationship" && /\bfriend\b|\bami[gc][ao]\b|\bдруг\b|朋友/u.test(text)) {
+    const friendName = extractFriendName(text);
+    if (friendName) return `${friendName} is a friend`;
   }
-  if (memoryKind === "identity" && /\bafghan\b|阿富汗/u.test(raw)) return "Afghan nationality";
-  if (hasAny(dimension, [/language_preference/iu]) || memoryKind === "interaction_preference") {
-    if (/中文|chinese/iu.test(`${value} ${sourceText}`)) return "用中文回答";
-    if (/russian|русск/iu.test(`${value} ${sourceText}`)) return "Prefers responses in Russian";
-    if (/english|英文/iu.test(`${value} ${sourceText}`)) return "Prefers responses in English";
-    if (/metric unit|si\b/iu.test(`${value} ${sourceText}`)) return "Prefers example calculations in metric units";
-  }
-  if (/carbon fiber|steel angle/iu.test(`${value} ${sourceText}`)) {
-    return "Prefers using carbon fiber instead of steel angle for shear wall reinforcement";
-  }
-  if (/openpyxl/iu.test(`${value} ${sourceText}`)) {
-    return "Curious about Openpyxl functionality and table creation methods";
-  }
-  if (/xmlhttprequest/iu.test(`${value} ${sourceText}`)) {
-    return "Curious about XMLHttpRequest usage";
-  }
-  if (/ireader|掌阅|小说/iu.test(`${value} ${sourceText}`)) {
-    return "Curious about novel recommendations in iReader app";
-  }
-  if (/quiet|less crowded|人少|安静/u.test(`${value} ${sourceText}`)) {
-    return "Prefers quiet, less crowded tourist destinations";
-  }
-  if (/high[- ]?speed rail|subway|地铁|高铁/u.test(`${value} ${sourceText}`)) {
-    return raw;
-  }
-  if (/AIP|autoimmune protocol/iu.test(`${value} ${sourceText}`) && /avoid|grain|dairy|egg|legume|nuts?|nightshade/iu.test(`${value} ${sourceText}`)) {
-    return "Following Autoimmune Protocol (AIP) diet: avoids grains, legumes, eggs, dairy, nuts, seeds, nightshades, and certain spices";
-  }
-  if (/flare|substitution|recipe|lifestyle|AIP/iu.test(`${value} ${sourceText}`)) {
-    return "Sustained interest in AIP implementation: recipes, substitutions, flare management, and lifestyle integration";
-  }
-  if (/stress|sleep|toxin|environmental/iu.test(`${value} ${sourceText}`)) {
-    return "Requires avoidance of inflammatory triggers: stress, poor sleep, and environmental toxins";
-  }
-  if (/cousin|brother|sister|mother|father|wife|husband|spouse|son|daughter/iu.test(`${value} ${sourceText}`) && !/\bis\b/iu.test(raw)) {
-    const cleaned = raw.replace(/^my\s+/iu, "").trim();
-    return cleaned ? cleaned[0].toUpperCase() + cleaned.slice(1) : raw;
-  }
-  if (/born on|resident of|interested in|curious about|prefers |following |sustained interest in /iu.test(raw)) {
-    return raw;
-  }
-  if (/leadership|personal development|self[- ]help|motivation/iu.test(`${value} ${sourceText}`)) {
-    return "Sustained interest in personal development and leadership literature";
-  }
-  if (/worldbuilding|story|plot|narrative|theme|inspired by|loneliness|post-apocalyptic|alien invasion/iu.test(`${value} ${sourceText}`)) {
-    return raw
-      .replace(/^working on /iu, "")
-      .replace(/^currently writing /iu, "")
-      .replace(/^enjoys writing /iu, "Interested in writing ")
-      .replace(/^prefers loneliness as the main tone$/iu, "Focuses on loneliness as a narrative theme")
-      .replace(/^inspired by /iu, "Creative inspirations: ");
-  }
-  if (/[^\x00-\x7F]/u.test(raw) && !/中文回答/u.test(raw)) {
-    return sourceText && sourceText !== raw ? sourceText : raw;
-  }
-  if (condition.includes("chinese") && raw === "中文") return "用中文回答";
+  void dimension;
+  void condition;
   return raw;
+}
+
+function extractFriendName(text: string): string | null {
+  const patterns = [
+    /\bfriend named\s+([\p{L}'-]{2,40})/iu,
+    /\bmy friend\s+([\p{L}'-]{2,40})/iu,
+    /\bmi amig[ao]\s+([\p{L}'-]{2,40})/iu,
+    /\bamig[ao]\s+([\p{L}'-]{2,40})/iu,
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match?.[1]) return match[1].trim();
+  }
+  return null;
 }
 
 export function mapTask1MemoryFactsToItems(facts: unknown[]): MemoryItem[] {
