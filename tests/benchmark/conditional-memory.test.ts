@@ -122,6 +122,34 @@ test("conditional retriever ranks memories by similar condition", () => {
   assert.match(rendered, /prefers high-level summaries/);
 });
 
+test("conditional retriever activates a temporary exception only in its stated scope", () => {
+  const base = memoryEvent({
+    value: "prefers detailed explanations",
+    evidence: "I normally prefer detailed explanations.",
+  });
+  const exception = memoryEvent({
+    value: "prefers concise explanations",
+    evidence: "Today, keep explanations concise.",
+    operationHint: "exception",
+    scope: "task_local",
+    createdAt: "2026-06-25T02:00:00.000Z",
+  });
+  const states = applyMemoryEvents([], [base, exception]).states;
+
+  const local = retrieveConditionalMemories({
+    query: "Explain the memory system concisely today.",
+    states,
+  });
+  const normal = retrieveConditionalMemories({
+    query: "Explain the memory system normally.",
+    states,
+  });
+
+  assert.equal(local.some((item) => item.state.value === "prefers concise explanations"), true);
+  assert.equal(normal.some((item) => item.state.value === "prefers concise explanations"), false);
+  assert.equal(normal.some((item) => item.state.value === "prefers detailed explanations"), true);
+});
+
 let eventCounter = 0;
 
 function memoryEvent(overrides: Partial<MemoryEvent> = {}): MemoryEvent {

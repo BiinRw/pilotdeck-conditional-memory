@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { memoryStateKey, normalizeText } from "./conditionSignature.js";
+import {
+  conditionSignature,
+  inferLocalTemporalScope,
+  memoryStateKey,
+  normalizeMemoryCondition,
+  normalizeText,
+} from "./conditionSignature.js";
 import type {
   ConditionalMemoryHistoryEntry,
   ConditionalMemoryState,
@@ -182,8 +188,19 @@ function historyEntry(
 }
 
 function normalizeEvent(event: MemoryEvent): MemoryEvent {
+  const localScope = event.operationHint === "exception" || event.scope === "task_local"
+    ? inferLocalTemporalScope(event.evidence)
+    : undefined;
+  const condition = normalizeMemoryCondition({
+    ...event.condition,
+    ...(localScope
+      ? { custom: { ...(event.condition.custom ?? {}), temporal_scope: localScope } }
+      : {}),
+  });
   return {
     ...event,
+    condition,
+    conditionSignature: conditionSignature(condition),
     axis: normalizeText(event.axis).replace(/\s+/gu, "_") || "general",
     value: event.value.trim().replace(/\s+/gu, " "),
     evidence: event.evidence.trim().replace(/\s+/gu, " "),

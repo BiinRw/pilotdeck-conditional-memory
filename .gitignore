@@ -193,3 +193,14 @@ test-results/
 
 # Auto-Research-Skills (local-only)
 Auto-Research-Skills/
+
+# ECSMem local working copies and generated experimental examples
+.data/
+ui/server/data/ecsmem/examples.json
+
+# Local experiment credentials; commit only the matching *.example.yaml templates
+tests/benchmark/configs/openai_gpt41_mini_memory.yaml
+tests/benchmark/configs/local_qwen25_7b_gpu0_memory.yaml
+tests/benchmark/configs/local_qwen25_7b_gpu3_memory.yaml
+__pycache__/
+*.pyc

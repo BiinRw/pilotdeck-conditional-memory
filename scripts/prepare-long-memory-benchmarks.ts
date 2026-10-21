@@ -8,11 +8,17 @@ type CliOptions = {
   sourceRoot: string;
   outputDir: string;
   limitPerDataset: number;
+  limitPerDatasetExplicit: boolean;
   maxHistoryTurns: number;
+  noTrimHistory: boolean;
   projectRoot: string;
   benchmarks: Array<UnifiedCase["benchmark"]>;
   memBenchFiles?: string[];
   memBenchCategories?: string[];
+  memBenchSource: "memdata" | "data2test";
+  memBenchPaperSubset?: "subdataset1" | "subdataset2";
+  memBenchPaperGroup?: "ps-rm" | "ps-fm" | "os-rm" | "os-fm";
+  locomoSampleIds?: string[];
 };
 
 type UnifiedTurn = {
@@ -33,6 +39,7 @@ type UnifiedSession = {
 type UnifiedCase = {
   benchmark: "longmemeval" | "locomo" | "membench";
   case_id: string;
+  memory_group_id?: string;
   source_file: string;
   question: string;
   answer: string;
@@ -65,17 +72,20 @@ async function main(): Promise<void> {
   await mkdir(outputDir, { recursive: true });
 
   const sourceRoot = path.resolve(options.sourceRoot);
-  const cases = [
+  const rawCases = [
     ...(options.benchmarks.includes("longmemeval")
       ? await loadLongMemEvalCases(sourceRoot, options.limitPerDataset)
       : []),
     ...(options.benchmarks.includes("locomo")
-      ? await loadLoCoMoCases(sourceRoot, options.limitPerDataset)
+      ? await loadLoCoMoCases(sourceRoot, options.limitPerDataset, options.locomoSampleIds)
       : []),
     ...(options.benchmarks.includes("membench")
       ? await loadMemBenchCases(sourceRoot, options.limitPerDataset, options)
       : []),
-  ].map((benchmarkCase) => trimHistory(benchmarkCase, options.maxHistoryTurns));
+  ];
+  const cases = options.noTrimHistory
+    ? rawCases
+    : rawCases.map((benchmarkCase) => trimHistory(benchmarkCase, options.maxHistoryTurns));
 
   const jsonlPath = path.join(outputDir, "long_memory_cases.sample.jsonl");
   await writeFile(jsonlPath, `${cases.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
@@ -84,7 +94,7 @@ async function main(): Promise<void> {
   const suitePath = path.join(outputDir, "long_memory_pilotdeck_suite.sample.json");
   await writeFile(suitePath, `${JSON.stringify(suite, null, 2)}\n`, "utf8");
 
-  const summary = summarizeCases(cases);
+  const summary = summarizeCases(cases, options);
   const summaryPath = path.join(outputDir, "summary.json");
   await writeFile(summaryPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
 
@@ -103,9 +113,12 @@ function parseArgs(argv: string[]): CliOptions {
     sourceRoot: path.resolve(process.cwd(), "..", "external_benchmarks"),
     outputDir: path.resolve(process.cwd(), "..", "long_memory_benchmark_data"),
     limitPerDataset: 3,
+    limitPerDatasetExplicit: false,
     maxHistoryTurns: 80,
+    noTrimHistory: false,
     projectRoot: process.cwd(),
     benchmarks: ["longmemeval", "locomo", "membench"],
+    memBenchSource: "memdata",
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -120,12 +133,16 @@ function parseArgs(argv: string[]): CliOptions {
       options.outputDir = arg.slice("--output-dir=".length);
     } else if (arg === "--limit-per-dataset") {
       options.limitPerDataset = Number(argv[++index]);
+      options.limitPerDatasetExplicit = true;
     } else if (arg.startsWith("--limit-per-dataset=")) {
       options.limitPerDataset = Number(arg.slice("--limit-per-dataset=".length));
+      options.limitPerDatasetExplicit = true;
     } else if (arg === "--max-history-turns") {
       options.maxHistoryTurns = Number(argv[++index]);
     } else if (arg.startsWith("--max-history-turns=")) {
       options.maxHistoryTurns = Number(arg.slice("--max-history-turns=".length));
+    } else if (arg === "--no-trim-history") {
+      options.noTrimHistory = true;
     } else if (arg === "--project-root") {
       options.projectRoot = argv[++index];
     } else if (arg.startsWith("--project-root=")) {
@@ -142,6 +159,22 @@ function parseArgs(argv: string[]): CliOptions {
       options.memBenchCategories = parseCsv(argv[++index]);
     } else if (arg.startsWith("--membench-categories=")) {
       options.memBenchCategories = parseCsv(arg.slice("--membench-categories=".length));
+    } else if (arg === "--membench-source") {
+      options.memBenchSource = parseMemBenchSource(argv[++index]);
+    } else if (arg.startsWith("--membench-source=")) {
+      options.memBenchSource = parseMemBenchSource(arg.slice("--membench-source=".length));
+    } else if (arg === "--membench-paper-subset") {
+      options.memBenchPaperSubset = parseMemBenchPaperSubset(argv[++index]);
+    } else if (arg.startsWith("--membench-paper-subset=")) {
+      options.memBenchPaperSubset = parseMemBenchPaperSubset(arg.slice("--membench-paper-subset=".length));
+    } else if (arg === "--membench-paper-group") {
+      options.memBenchPaperGroup = parseMemBenchPaperGroup(argv[++index]);
+    } else if (arg.startsWith("--membench-paper-group=")) {
+      options.memBenchPaperGroup = parseMemBenchPaperGroup(arg.slice("--membench-paper-group=".length));
+    } else if (arg === "--locomo-sample-ids") {
+      options.locomoSampleIds = parseCsv(argv[++index]);
+    } else if (arg.startsWith("--locomo-sample-ids=")) {
+      options.locomoSampleIds = parseCsv(arg.slice("--locomo-sample-ids=".length));
     }
   }
 
@@ -153,6 +186,24 @@ function parseArgs(argv: string[]): CliOptions {
   }
 
   return options as CliOptions;
+}
+
+function parseMemBenchSource(value: string): CliOptions["memBenchSource"] {
+  if (value === "memdata" || value === "data2test") return value;
+  throw new Error(`Unsupported --membench-source ${value}; expected memdata or data2test.`);
+}
+
+function parseMemBenchPaperSubset(value: string): NonNullable<CliOptions["memBenchPaperSubset"]> {
+  if (value === "subdataset1" || value === "subdataset2") return value;
+  throw new Error(`Unsupported --membench-paper-subset ${value}; expected subdataset1 or subdataset2.`);
+}
+
+function parseMemBenchPaperGroup(value: string): NonNullable<CliOptions["memBenchPaperGroup"]> {
+  const normalized = value.toLowerCase();
+  if (normalized === "ps-rm" || normalized === "ps-fm" || normalized === "os-rm" || normalized === "os-fm") {
+    return normalized;
+  }
+  throw new Error(`Unsupported --membench-paper-group ${value}; expected ps-rm, ps-fm, os-rm, or os-fm.`);
 }
 
 function parseBenchmarks(value: string): Array<UnifiedCase["benchmark"]> {
@@ -202,11 +253,14 @@ async function loadLongMemEvalCases(sourceRoot: string, limit: number): Promise<
   });
 }
 
-async function loadLoCoMoCases(sourceRoot: string, limit: number): Promise<UnifiedCase[]> {
+async function loadLoCoMoCases(sourceRoot: string, limit: number, sampleIds?: string[]): Promise<UnifiedCase[]> {
   const sourceFile = path.join(sourceRoot, "LoCoMo", "data", "locomo10.json");
   const rows = await readJsonArray<JsonObject>(sourceFile);
   const cases: UnifiedCase[] = [];
+  const allowedSampleIds = new Set(sampleIds ?? []);
   for (const sample of rows) {
+    const sampleId = String(sample.sample_id ?? "locomo");
+    if (allowedSampleIds.size > 0 && !allowedSampleIds.has(sampleId)) continue;
     const conversation = asObject(sample.conversation);
     const sessions = Object.keys(conversation)
       .filter((key) => /^session_\d+$/.test(key))
@@ -216,21 +270,24 @@ async function loadLoCoMoCases(sourceRoot: string, limit: number): Promise<Unifi
         timestamp: optionalString(conversation[`${sessionKey}_date_time`]),
         turns: asArray(conversation[sessionKey]).map((turn) => {
           const value = asObject(turn);
+          const text = String(value.text ?? "");
+          const imageCaption = optionalString(value.blip_caption);
           return {
             role: "speaker" as const,
             speaker: optionalString(value.speaker),
-            content: String(value.text ?? ""),
+            content: imageCaption ? `${text}\n[Shared image caption: ${imageCaption}]` : text,
             timestamp: optionalString(conversation[`${sessionKey}_date_time`]),
             source_id: optionalString(value.dia_id),
           };
         }),
       }));
 
-    for (const qa of asArray(sample.qa)) {
+    for (const [qaIndex, qa] of asArray(sample.qa).entries()) {
       const qaObject = asObject(qa);
       cases.push(withHistoryCount({
         benchmark: "locomo",
-        case_id: `${String(sample.sample_id ?? "locomo")}:${cases.length}`,
+        case_id: `${sampleId}:${qaIndex}`,
+        memory_group_id: sampleId,
         source_file: sourceFile,
         question: String(qaObject.question ?? ""),
         answer: String(qaObject.answer ?? ""),
@@ -246,6 +303,14 @@ async function loadLoCoMoCases(sourceRoot: string, limit: number): Promise<Unifi
 }
 
 async function loadMemBenchCases(sourceRoot: string, limit: number, options: CliOptions): Promise<UnifiedCase[]> {
+  if (options.memBenchSource === "data2test") {
+    return loadMemBenchData2TestPaperCases(
+      sourceRoot,
+      options.limitPerDatasetExplicit ? limit : undefined,
+      options,
+    );
+  }
+
   const defaultFiles = [
     "MemData/FirstAgent/simple.json",
     "MemData/FirstAgent/conditional.json",
@@ -275,7 +340,7 @@ async function loadMemBenchCases(sourceRoot: string, limit: number, options: Cli
           choices: normalizeChoices(qa.choices),
           gold_choice: optionalString(qa.ground_truth),
           evidence: qa.target_step_id,
-          sessions: normalizeMemBenchSessions(value.message_list),
+          sessions: normalizeMemBenchSessions(value.message_list, qa.target_step_id),
           history_turn_count: 0,
         }));
         if (cases.length >= limit) return cases;
@@ -285,52 +350,219 @@ async function loadMemBenchCases(sourceRoot: string, limit: number, options: Cli
   return cases;
 }
 
-function normalizeMemBenchSessions(messageList: unknown): UnifiedSession[] {
+type MemBenchData2TestPlan = {
+  subset: NonNullable<CliOptions["memBenchPaperSubset"]>;
+  group: NonNullable<CliOptions["memBenchPaperGroup"]>;
+  splitDir: "0-10k" | "100k";
+  suffix: "0" | "100";
+  fileBase: "FirstAgentDataHighLevel" | "FirstAgentDataLowLevel" | "ThirdAgentDataHighLevel" | "ThirdAgentDataLowLevel";
+  perLeaf: number;
+  allowedLeaves?: Set<string>;
+};
+
+function buildMemBenchData2TestPlan(options: CliOptions): MemBenchData2TestPlan {
+  const subset = options.memBenchPaperSubset;
+  const group = options.memBenchPaperGroup;
+  if (!subset || !group) {
+    throw new Error("data2test mode requires --membench-paper-subset and --membench-paper-group.");
+  }
+
+  const splitDir = subset === "subdataset1" ? "0-10k" : "100k";
+  const suffix = subset === "subdataset1" ? "0" : "100";
+  const reflectiveLeaves = new Set([
+    "highlevel/movie",
+    "highlevel/food",
+    "highlevel/book",
+    "highlevel_rec/movie",
+    "highlevel_rec/food",
+    "highlevel_rec/book",
+  ]);
+  const observationReflectiveLeaves = new Set([
+    "highlevel/movie",
+    "highlevel/food",
+    "highlevel/book",
+  ]);
+
+  if (group === "ps-rm") {
+    return {
+      subset,
+      group,
+      splitDir,
+      suffix,
+      fileBase: "FirstAgentDataHighLevel",
+      perLeaf: subset === "subdataset1" ? 20 : 5,
+      allowedLeaves: reflectiveLeaves,
+    };
+  }
+  if (group === "ps-fm") {
+    return {
+      subset,
+      group,
+      splitDir,
+      suffix,
+      fileBase: "FirstAgentDataLowLevel",
+      perLeaf: subset === "subdataset1" ? 20 : 5,
+    };
+  }
+  if (group === "os-rm") {
+    return {
+      subset,
+      group,
+      splitDir,
+      suffix,
+      fileBase: "ThirdAgentDataHighLevel",
+      perLeaf: subset === "subdataset1" ? 20 : 5,
+      allowedLeaves: observationReflectiveLeaves,
+    };
+  }
+  return {
+    subset,
+    group,
+    splitDir,
+    suffix,
+    fileBase: "ThirdAgentDataLowLevel",
+    perLeaf: subset === "subdataset1" ? 10 : 3,
+  };
+}
+
+async function loadMemBenchData2TestPaperCases(
+  sourceRoot: string,
+  limit: number | undefined,
+  options: CliOptions,
+): Promise<UnifiedCase[]> {
+  const plan = buildMemBenchData2TestPlan(options);
+  const sourceFile = path.join(
+    sourceRoot,
+    "Membench",
+    "data2test",
+    plan.splitDir,
+    `${plan.fileBase}_multiple_${plan.suffix}.json`,
+  );
+  const data = await readJsonObject(sourceFile);
+  const cases: UnifiedCase[] = [];
+  for (const [qaType, categoryMap] of Object.entries(data)) {
+    for (const [category, trajectories] of Object.entries(asObject(categoryMap))) {
+      const leaf = `${qaType}/${category}`;
+      if (plan.allowedLeaves && !plan.allowedLeaves.has(leaf)) continue;
+      const selected = asArray(trajectories).slice(0, plan.perLeaf);
+      if (selected.length < plan.perLeaf) {
+        throw new Error(`Not enough MemBench data2test samples for ${leaf}: expected ${plan.perLeaf}, got ${selected.length}.`);
+      }
+      for (const trajectory of selected) {
+        const value = asObject(trajectory);
+        const qa = asObject(value.QA);
+        cases.push(withHistoryCount({
+          benchmark: "membench",
+          case_id: [
+            "membench",
+            "paper",
+            plan.subset,
+            plan.group,
+            qaType,
+            category,
+            String(value.tid ?? cases.length),
+          ].join(":"),
+          source_file: sourceFile,
+          question: String(qa.question ?? ""),
+          answer: String(qa.answer ?? ""),
+          question_type: `${plan.subset}/${plan.group}/${qaType}/${category}`,
+          question_date: optionalString(qa.time),
+          choices: normalizeChoices(qa.choices),
+          gold_choice: optionalString(qa.ground_truth),
+          evidence: qa.target_step_id,
+          sessions: normalizeMemBenchSessions(value.message_list, qa.target_step_id),
+          history_turn_count: 0,
+        }));
+        if (limit !== undefined && cases.length >= limit) return cases;
+      }
+    }
+  }
+  return cases;
+}
+
+function normalizeMemBenchSessions(messageList: unknown, evidence?: unknown): UnifiedSession[] {
   const rawSessions = asArray(messageList);
   if (rawSessions.length === 0) return [];
 
   if (rawSessions.every((entry) => Array.isArray(entry))) {
     return rawSessions.map((session, sessionIndex) => ({
       session_id: `session_${sessionIndex}`,
-      turns: asArray(session).flatMap((turn, turnIndex) => memBenchTurnPair(asObject(turn), sessionIndex, turnIndex)),
+      turns: asArray(session).flatMap((turn, turnIndex) => memBenchTurnPair(
+        turn,
+        sessionIndex,
+        turnIndex,
+        isMemBenchEvidenceTurn(evidence, sessionIndex, turnIndex),
+      )),
     }));
   }
 
   return [{
     session_id: "session_0",
-    turns: rawSessions.flatMap((turn, turnIndex) => memBenchTurnPair(asObject(turn), 0, turnIndex)),
+    turns: rawSessions.flatMap((turn, turnIndex) => memBenchTurnPair(
+      turn,
+      0,
+      turnIndex,
+      isMemBenchEvidenceTurn(evidence, 0, turnIndex),
+    )),
   }];
 }
 
-function memBenchTurnPair(turn: JsonObject, sessionIndex: number, turnIndex: number): UnifiedTurn[] {
-  const timestamp = optionalString(turn.time);
-  const sourceId = `${sessionIndex}:${turn.mid ?? turn.sid ?? turnIndex}`;
-  if (typeof turn.message === "string") {
+function isMemBenchEvidenceTurn(evidence: unknown, sessionIndex: number, turnIndex: number): boolean {
+  return asArray(evidence).some((target) => {
+    if (typeof target === "number") return sessionIndex === 0 && target === turnIndex;
+    const pair = asArray(target).filter((item): item is number => typeof item === "number");
+    if (pair.length === 1) return pair[0] === turnIndex;
+    if (pair.length >= 2) {
+      return (pair[0] === turnIndex && pair[1] === sessionIndex)
+        || (pair[0] === sessionIndex && pair[1] === turnIndex);
+    }
+    return false;
+  });
+}
+
+function memBenchTurnPair(turn: unknown, sessionIndex: number, turnIndex: number, hasAnswer: boolean): UnifiedTurn[] {
+  const sourceId = `${sessionIndex}:${turnIndex}`;
+  if (typeof turn === "string") {
     return [{
       role: "user",
-      content: withMeta(turn.message, turn.place, turn.time),
-      timestamp,
+      content: turn,
       source_id: sourceId,
+      has_answer: hasAnswer,
     }];
   }
 
-  const user = String(turn.user_message ?? turn.user ?? "");
-  const assistant = String(turn.assistant_message ?? turn.assistant ?? "");
+  const turnObject = asObject(turn);
+  const timestamp = optionalString(turnObject.time);
+  const objectSourceId = `${sessionIndex}:${turnObject.mid ?? turnObject.sid ?? turnIndex}`;
+  if (typeof turnObject.message === "string") {
+    return [{
+      role: "user",
+      content: withMeta(turnObject.message, turnObject.place, turnObject.time),
+      timestamp,
+      source_id: objectSourceId,
+      has_answer: hasAnswer,
+    }];
+  }
+
+  const user = String(turnObject.user_message ?? turnObject.user ?? "");
+  const assistant = String(turnObject.assistant_message ?? turnObject.assistant ?? turnObject.agent ?? "");
   const result: UnifiedTurn[] = [];
   if (user) {
     result.push({
       role: "user",
-      content: withMeta(user, turn.place, turn.time),
+      content: withMeta(user, turnObject.place, turnObject.time),
       timestamp,
-      source_id: `${sourceId}:user`,
+      source_id: `${objectSourceId}:user`,
+      has_answer: hasAnswer,
     });
   }
   if (assistant) {
     result.push({
       role: "assistant",
-      content: withMeta(assistant, turn.place, turn.time),
+      content: withMeta(assistant, turnObject.place, turnObject.time),
       timestamp,
-      source_id: `${sourceId}:assistant`,
+      source_id: `${objectSourceId}:assistant`,
+      has_answer: hasAnswer,
     });
   }
   return result;
@@ -404,7 +636,7 @@ function buildSingleTurnQaPrompt(benchmarkCase: UnifiedCase): string {
   ].join("\n");
 }
 
-function summarizeCases(cases: UnifiedCase[]): JsonObject {
+function summarizeCases(cases: UnifiedCase[], options: CliOptions): JsonObject {
   const byBenchmark: Record<string, number> = {};
   const byType: Record<string, number> = {};
   let totalTurns = 0;
@@ -416,6 +648,12 @@ function summarizeCases(cases: UnifiedCase[]): JsonObject {
   }
   return {
     caseCount: cases.length,
+    memBenchSource: options.memBenchSource,
+    ...(options.memBenchSource === "data2test" ? {
+      memBenchPaperSubset: options.memBenchPaperSubset,
+      memBenchPaperGroup: options.memBenchPaperGroup,
+      noTrimHistory: options.noTrimHistory,
+    } : {}),
     byBenchmark,
     byType,
     totalHistoryTurns: totalTurns,
@@ -468,9 +706,22 @@ function normalizeChoices(value: unknown): Record<string, string> | undefined {
   const object = asObject(value);
   const choices: Record<string, string> = {};
   for (const key of ["A", "B", "C", "D"]) {
-    if (typeof object[key] === "string") choices[key] = object[key];
+    const choice = normalizeChoiceValue(object[key]);
+    if (choice) choices[key] = choice;
   }
   return Object.keys(choices).length > 0 ? choices : undefined;
+}
+
+function normalizeChoiceValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number") return String(value);
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => typeof item === "string" || typeof item === "number" ? String(item) : "")
+      .filter((item) => item.trim())
+      .join(" | ");
+  }
+  return "";
 }
 
 main().catch((error) => {

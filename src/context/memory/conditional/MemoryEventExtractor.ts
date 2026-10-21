@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { jsonrepair } from "jsonrepair";
 import type { ModelRuntime } from "../../../model/ModelRuntime.js";
-import type { CanonicalModelRequest, CanonicalOutputSchema } from "../../../model/protocol/canonical.js";
 import { extractStructuredOutput } from "../../../model/structuredOutput/extractStructuredOutput.js";
+import type { CanonicalModelRequest, CanonicalOutputSchema } from "../../../model/protocol/canonical.js";
 import { conditionSignature } from "./conditionSignature.js";
 import { conditionFromMaybeObject, normalizeEvent } from "./ConditionalMemoryStore.js";
 import type {
@@ -27,7 +28,7 @@ export type MemoryEventExtractorInput = {
 };
 
 type ExtractedMemoryEvent = {
-  condition: MemoryCondition;
+  condition: ExtractedMemoryCondition;
   axis: string;
   value: string;
   polarity: ConditionalMemoryPolarity;
@@ -41,7 +42,32 @@ type ExtractorOutput = {
   events: ExtractedMemoryEvent[];
 };
 
-const MEMORY_EVENT_SCHEMA: CanonicalOutputSchema = {
+type ExtractedMemoryCondition = Omit<MemoryCondition, "custom"> & {
+  custom_key: string | null;
+  custom_value: string | null;
+  custom?: Record<string, unknown>;
+};
+
+const MEMORY_EVENT_SYSTEM_PROMPT = [
+  "You extract conditional user-memory events.",
+  "The memory model is p | c: under condition c, user information p is useful later.",
+  "Only extract events grounded in the user's own turns.",
+  "Do not decide final memory state. The program will run a state machine.",
+  "",
+  "Extract durable or conditionally reusable user facts, preferences, constraints, needs, interests, relationships, habits, plans, and feedback.",
+  "Do not extract ordinary questions, one-off task parameters, quoted content, role-play facts, assignment case facts, or assistant behavior unless the user is stating a reusable preference about assistant behavior.",
+  "If a signal is useful only in the current session/task, use scope=session or task_local, not long_term.",
+  "",
+  "condition should be compact and reusable. Use null for unknown slots. If one extra condition slot is needed, use custom_key and custom_value; otherwise set both to null.",
+  "axis is the controlled variable under that condition, such as response_style, language, format, topic_interest, occupation, location, relationship, constraint, project_goal.",
+  "value is the memory p. Keep it atomic and short. Do not join multiple memories with and/or/semicolons.",
+  "operation_hint is only a hint: replace/negate when the user explicitly corrects old memory, reinforce when they repeat an existing state, exception for temporary exceptions, ignore for weak or unsafe candidates.",
+  "Return ONLY a JSON object with key events.",
+  "Each event must contain: condition, axis, value, polarity, scope, operation_hint, evidence, confidence.",
+  "condition must contain: domain, task, object, audience, language, channel, custom_key, custom_value.",
+].join("\n");
+
+const MEMORY_EVENT_OUTPUT_SCHEMA: CanonicalOutputSchema = {
   name: "conditional_memory_events",
   strict: true,
   schema: {
@@ -59,7 +85,7 @@ const MEMORY_EVENT_SCHEMA: CanonicalOutputSchema = {
             condition: {
               type: "object",
               additionalProperties: false,
-              required: ["domain", "task", "object", "audience", "language", "channel", "custom"],
+              required: ["domain", "task", "object", "audience", "language", "channel", "custom_key", "custom_value"],
               properties: {
                 domain: { type: ["string", "null"] },
                 task: { type: ["string", "null"] },
@@ -67,22 +93,14 @@ const MEMORY_EVENT_SCHEMA: CanonicalOutputSchema = {
                 audience: { type: ["string", "null"] },
                 language: { type: ["string", "null"] },
                 channel: { type: ["string", "null"] },
-                custom: {
-                  type: "object",
-                  additionalProperties: { type: "string" },
-                },
+                custom_key: { type: ["string", "null"] },
+                custom_value: { type: ["string", "null"] },
               },
             },
             axis: { type: "string" },
             value: { type: "string" },
-            polarity: {
-              type: "string",
-              enum: ["prefer", "disprefer", "fact", "need", "interest", "constraint"],
-            },
-            scope: {
-              type: "string",
-              enum: ["long_term", "session", "task_local"],
-            },
+            polarity: { type: "string", enum: ["prefer", "disprefer", "fact", "need", "interest", "constraint"] },
+            scope: { type: "string", enum: ["long_term", "session", "task_local"] },
             operation_hint: {
               type: "string",
               enum: ["create_or_update", "reinforce", "replace", "negate", "exception", "ignore"],
@@ -95,23 +113,6 @@ const MEMORY_EVENT_SCHEMA: CanonicalOutputSchema = {
     },
   },
 };
-
-const MEMORY_EVENT_SYSTEM_PROMPT = [
-  "You extract conditional user-memory events.",
-  "The memory model is p | c: under condition c, user information p is useful later.",
-  "Only extract events grounded in the user's own turns.",
-  "Do not decide final memory state. The program will run a state machine.",
-  "",
-  "Extract durable or conditionally reusable user facts, preferences, constraints, needs, interests, relationships, habits, plans, and feedback.",
-  "Do not extract ordinary questions, one-off task parameters, quoted content, role-play facts, assignment case facts, or assistant behavior unless the user is stating a reusable preference about assistant behavior.",
-  "If a signal is useful only in the current session/task, use scope=session or task_local, not long_term.",
-  "",
-  "condition should be compact and reusable. Use null for unknown slots and {} for custom when empty.",
-  "axis is the controlled variable under that condition, such as response_style, language, format, topic_interest, occupation, location, relationship, constraint, project_goal.",
-  "value is the memory p. Keep it atomic and short. Do not join multiple memories with and/or/semicolons.",
-  "operation_hint is only a hint: replace/negate when the user explicitly corrects old memory, reinforce when they repeat an existing state, exception for temporary exceptions, ignore for weak or unsafe candidates.",
-  "Return valid JSON only.",
-].join("\n");
 
 export class MemoryEventExtractor {
   constructor(
@@ -136,10 +137,9 @@ export class MemoryEventExtractor {
         },
       ],
       maxOutputTokens: 1800,
-      temperature: 0,
       thinking: { enabled: false },
       stream: false,
-      outputSchema: MEMORY_EVENT_SCHEMA,
+      outputSchema: MEMORY_EVENT_OUTPUT_SCHEMA,
     };
 
     try {
@@ -147,12 +147,21 @@ export class MemoryEventExtractor {
       const timeout = setTimeout(() => controller.abort(), this.options.timeoutMs ?? 20_000);
       try {
         const response = await this.options.runtime.complete(request, { signal: controller.signal });
-        const parsed = extractStructuredOutput(response, { validate: validateExtractorOutput });
-        if (!parsed.ok) {
-          this.options.onDebug?.({ stage: "conditional_memory_extract_parse_failed", error: parsed.reason });
+        const structured = extractStructuredOutput(response);
+        const parsed = structured.ok
+          ? coerceExtractorOutput(structured.value)
+          : parseExtractorOutput(response.content
+          .map((block) => block.type === "text" ? block.text : "")
+          .join("")
+          .trim());
+        if (!parsed) {
+          this.options.onDebug?.({
+            stage: "conditional_memory_extract_parse_failed",
+            error: structured.ok ? "invalid_structured_payload" : structured.reason,
+          });
           return [];
         }
-        return sanitizeExtractorOutput(parsed.value as ExtractorOutput, input);
+        return sanitizeExtractorOutput(parsed, input);
       } finally {
         clearTimeout(timeout);
       }
@@ -178,6 +187,31 @@ function buildExtractorPrompt(input: MemoryEventExtractorInput): string {
     "",
     "Recent assistant turns for context only:",
     JSON.stringify(input.recentAssistantTurns.slice(-4), null, 2),
+    "",
+    "Output JSON shape:",
+    JSON.stringify({
+      events: [{
+        condition: {
+          domain: null,
+          task: null,
+          object: null,
+          audience: null,
+          language: null,
+          channel: null,
+          custom_key: null,
+          custom_value: null,
+        },
+        axis: "response_style",
+        value: "prefers concise answers",
+        polarity: "prefer",
+        scope: "long_term",
+        operation_hint: "create_or_update",
+        evidence: "user's exact supporting words",
+        confidence: 0.8,
+      }],
+    }, null, 2),
+    "",
+    'If there are no valid memory events, return exactly: {"events":[]}',
   ].join("\n");
 }
 
@@ -210,10 +244,64 @@ function validateExtractorOutput(value: unknown): boolean {
   });
 }
 
+function parseExtractorOutput(text: string): ExtractorOutput | null {
+  if (!text) return null;
+  const candidates = [text];
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/iu);
+  if (fenced?.[1]) candidates.push(fenced[1]);
+  const objectMatch = text.match(/\{[\s\S]*\}/u);
+  if (objectMatch?.[0]) candidates.push(objectMatch[0]);
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      const coerced = coerceExtractorOutput(parsed);
+      if (coerced) return coerced;
+    } catch {
+      try {
+        const repaired = JSON.parse(jsonrepair(candidate)) as unknown;
+        const coerced = coerceExtractorOutput(repaired);
+        if (coerced) return coerced;
+      } catch {
+        // Try the next candidate.
+      }
+    }
+  }
+  return null;
+}
+
+function coerceExtractorOutput(value: unknown): ExtractorOutput | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rawEvents = (value as { events?: unknown }).events;
+  if (!Array.isArray(rawEvents)) return null;
+  const events: ExtractedMemoryEvent[] = [];
+  for (const item of rawEvents) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    const eventValue = firstString(row.value, row.preference, row.fact, row.memory, row.content);
+    const axis = firstString(row.axis, row.dimension, row.attribute, row.field, "general");
+    const evidence = firstString(row.evidence, row.evidence_text, row.source_span, row.source, eventValue);
+    if (!eventValue || !axis || !evidence) continue;
+    const condition = row.condition && typeof row.condition === "object" && !Array.isArray(row.condition)
+      ? row.condition as ExtractedMemoryCondition
+      : {} as ExtractedMemoryCondition;
+    events.push({
+      condition,
+      axis,
+      value: eventValue,
+      polarity: firstString(row.polarity, row.kind, "fact") as ConditionalMemoryPolarity,
+      scope: firstString(row.scope, row.time_scope, "session") as ConditionalMemoryScope,
+      operation_hint: firstString(row.operation_hint, row.operation, "create_or_update") as ConditionalMemoryOperationHint,
+      evidence,
+      confidence: numberFromUnknown(row.confidence, 0.72),
+    });
+  }
+  return { events };
+}
+
 function sanitizeExtractorOutput(value: ExtractorOutput, input: MemoryEventExtractorInput): MemoryEvent[] {
   const events: MemoryEvent[] = [];
   for (const raw of value.events) {
-    const condition = conditionFromMaybeObject(raw.condition);
+    const condition = conditionFromExtracted(raw.condition);
     const axis = raw.axis.trim();
     const eventValue = raw.value.trim();
     const evidence = raw.evidence.trim();
@@ -242,11 +330,46 @@ function sanitizeExtractorOutput(value: ExtractorOutput, input: MemoryEventExtra
   return events.slice(0, 12);
 }
 
+function conditionFromExtracted(raw: ExtractedMemoryCondition): MemoryCondition {
+  const customKey = typeof raw.custom_key === "string" ? raw.custom_key.trim() : "";
+  const customValue = typeof raw.custom_value === "string" ? raw.custom_value.trim() : "";
+  return conditionFromMaybeObject({
+    domain: raw.domain,
+    task: raw.task,
+    object: raw.object,
+    audience: raw.audience,
+    language: raw.language,
+    channel: raw.channel,
+    custom: customKey && customValue
+      ? { [customKey]: customValue }
+      : raw.custom && typeof raw.custom === "object" && !Array.isArray(raw.custom)
+        ? raw.custom
+        : {},
+  });
+}
+
 function enumValue<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
-  return allowed.includes(value as T) ? value as T : fallback;
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return allowed.includes(normalized as T) ? normalized as T : fallback;
 }
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.max(0, Math.min(1, value));
+}
+
+function firstString(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function numberFromUnknown(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
 }

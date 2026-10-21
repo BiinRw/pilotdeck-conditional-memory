@@ -77,6 +77,7 @@ import authRoutes from './routes/auth.js';
 import mcpRoutes from './routes/mcp.js';
 import taskmasterRoutes from './routes/taskmaster.js';
 import memoryRoutes, { MEMORY_DASHBOARD_DIR } from './routes/memory.js';
+import ecsmemRoutes from './routes/ecsmem.js';
 import mcpUtilsRoutes from './routes/mcp-utils.js';
 import commandsRoutes from './routes/commands.js';
 import skillsRoutes from './routes/skills.js';
@@ -530,6 +531,7 @@ app.use('/api/taskmaster', authenticateToken, taskmasterRoutes);
 
 // Memory API Routes (protected)
 app.use('/api/memory', authenticateToken, memoryRoutes);
+app.use('/api/ecsmem', authenticateToken, ecsmemRoutes);
 
 // MCP utilities
 app.use('/api/mcp-utils', authenticateToken, mcpUtilsRoutes);

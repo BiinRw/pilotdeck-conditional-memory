@@ -1,0 +1,41 @@
+import { chromium, expect } from '@playwright/test';
+import { mkdirSync } from 'node:fs';
+const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
+const base = process.env.ECSMEM_DEMO_URL || 'http://127.0.0.1:5199';
+const output = '/tmp/ecsmem-visuals';
+mkdirSync(output, { recursive: true });
+try {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(`${base}/ecsmem-demo.html`);
+  await page.locator('.em-example').filter({ hasText: 'MemBench' }).click();
+  await expect(page.locator('.em-state-row')).toHaveCount(60);
+  await page.getByRole('button', { name: '关系图', exact: true }).click();
+  await page.getByLabel('图谱主体').selectOption('climb_fest');
+  await expect(page.locator('.em-graph-value')).not.toHaveCount(0);
+  await page.screenshot({ path: `${output}/graph-desktop.png` });
+  await page.getByLabel('图谱属性').selectOption('location');
+  await page.locator('.em-graph-value').filter({ hasText: 'Miami, FL' }).click();
+  await expect(page.locator('.em-evolution')).toBeVisible();
+  await expect(page.locator('.em-timeline').first().locator('li')).toHaveCount(2);
+  await expect(page.locator('.em-before').first()).toHaveText('Miami, CA');
+  await expect(page.locator('.em-current-value')).toHaveText('Miami, FL');
+  await page.screenshot({ path: `${output}/timeline-desktop.png` });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('.em-evolution').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${output}/timeline-mobile.png` });
+  await page.getByRole('button', { name: '关系图', exact: true }).click();
+  await page.getByLabel('图谱主体').selectOption('climb_fest');
+  await page.screenshot({ path: `${output}/graph-mobile.png` });
+  if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Page horizontal overflow');
+  // Wide graphs scroll inside their own viewport on mobile.
+  await page.locator('.em-graph-scroll').evaluate(el => { el.scrollLeft = el.scrollWidth; });
+  await page.locator('.em-example').filter({ hasText: 'AlpsBench' }).click();
+  await page.getByRole('button', { name: '条件记忆', exact: true }).click();
+  await page.getByRole('button', { name: '演化链', exact: true }).click();
+  await expect(page.getByText('此快照未保存状态转移日志')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  if (errors.length) throw new Error(errors.join('\n'));
+  console.log('PASS: graph filters, node navigation, real update chain, absent-history handling, desktop/mobile');
+} finally { await browser.close(); }

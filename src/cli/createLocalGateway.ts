@@ -24,7 +24,9 @@ import {
   TokenBudgetManager,
   ToolResultBudget,
   ConditionalMemoryResolver,
+  OpenAICompatibleEmbeddingProvider,
   SelectiveMemoryResolver,
+  StructuredMemoryVectorRetriever,
   createEdgeClawMemoryProviderFromConfig,
 } from "../context/index.js";
 import { FileHistoryStore } from "../session/filesystem/FileHistoryStore.js";
@@ -597,6 +599,12 @@ class ProjectRuntimeRegistry {
             now: this.options.now,
             modelRuntime: model,
             extractorModel: resolveSelectiveExtractorModel(snapshot),
+            statePolicy: this.options.env.PILOTDECK_CONDITIONAL_STATE_POLICY === "preference_only"
+              ? "preference_only"
+              : "all_reusable",
+            autoExtractOnCapture: this.options.env.PILOTDECK_CONDITIONAL_AUTO_EXTRACT !== "0",
+            includeConditionalContextOnRetrieve: this.options.env.PILOTDECK_CONDITIONAL_AUTO_RETRIEVE !== "0",
+            ...createConditionalVectorRetriever(this.options.env),
           }),
           service: baseMemory.service,
         }
@@ -1096,6 +1104,27 @@ class ProjectRuntimeRegistry {
       }),
     };
   }
+}
+
+function createConditionalVectorRetriever(
+  env: Record<string, string | undefined>,
+): { vectorRetriever: StructuredMemoryVectorRetriever } | Record<string, never> {
+  const endpoint = env.PILOTDECK_MEMORY_EMBEDDING_ENDPOINT?.trim();
+  const embeddingModel = env.PILOTDECK_MEMORY_EMBEDDING_MODEL?.trim();
+  if (!endpoint || !embeddingModel || env.PILOTDECK_MEMORY_VECTOR_RETRIEVAL === "0") return {};
+  const dimensions = Number(env.PILOTDECK_MEMORY_EMBEDDING_DIMENSIONS);
+  return {
+    vectorRetriever: new StructuredMemoryVectorRetriever({
+      provider: new OpenAICompatibleEmbeddingProvider({
+        endpoint,
+        model: embeddingModel,
+        ...(env.PILOTDECK_MEMORY_EMBEDDING_API_KEY
+          ? { apiKey: env.PILOTDECK_MEMORY_EMBEDDING_API_KEY }
+          : {}),
+        ...(Number.isFinite(dimensions) && dimensions > 0 ? { dimensions } : {}),
+      }),
+    }),
+  };
 }
 
 function resolveSelectiveExtractorModel(snapshot: PilotConfigSnapshot): { provider: string; model: string } {

@@ -2,6 +2,7 @@ import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { jsonrepair } from "jsonrepair";
 import { installGlobalProxy } from "../src/cli/proxy.js";
 import { createModelRuntime, extractStructuredOutput, type CanonicalOutputSchema } from "../src/model/index.js";
 import { getPilotConfigFilePath, loadPilotConfig } from "../src/pilot/index.js";
@@ -165,33 +166,85 @@ async function judgeRow(input: {
     };
   }
 
-  const response = await input.runtime.complete({
-    provider: input.judgeModel.provider,
-    model: input.judgeModel.model,
-    systemPrompt: JUDGE_SYSTEM_PROMPT,
-    messages: [
-      {
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text: buildJudgePrompt(input),
-          },
-        ],
-      },
-    ],
-    maxOutputTokens: 2400,
-    temperature: 0,
-    thinking: { enabled: false },
-    stream: false,
-    outputSchema: JUDGE_SCHEMA,
-  });
+  const supportsJsonSchema = input.runtime
+    .getCapabilities(input.judgeModel.provider, input.judgeModel.model)
+    .supportsJsonSchema;
+  let lastReason = "unknown";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const response = await input.runtime.complete({
+      provider: input.judgeModel.provider,
+      model: input.judgeModel.model,
+      systemPrompt: JUDGE_SYSTEM_PROMPT,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: [
+                buildJudgePrompt(input),
+                ...(attempt > 0
+                  ? ["", "FORMAT RETRY: Return exactly one JSON object with a decisions array. No markdown or explanation outside JSON."]
+                  : []),
+              ].join("\n"),
+            },
+          ],
+        },
+      ],
+      maxOutputTokens: 2400,
+      temperature: 0,
+      thinking: { enabled: false },
+      stream: false,
+      ...(supportsJsonSchema ? { outputSchema: JUDGE_SCHEMA } : {}),
+    });
 
-  const parsed = extractStructuredOutput(response, { validate: validateJudgeOutput });
-  if (!parsed.ok) {
-    throw new Error(`Judge output parse failed for ${input.benchmarkId}: ${parsed.reason}`);
+    const parsed = parseJudgeResponse(response);
+    if (parsed.ok) {
+      return sanitizeJudgeOutput(parsed.value, input.goldItems.length, input.predItems.length, input.coverageThreshold);
+    }
+    lastReason = parsed.reason;
   }
-  return sanitizeJudgeOutput(parsed.value as JudgeOutput, input.goldItems.length, input.predItems.length, input.coverageThreshold);
+  throw new Error(`Judge output parse failed for ${input.benchmarkId}: ${lastReason}`);
+}
+
+function parseJudgeResponse(
+  response: Awaited<ReturnType<ReturnType<typeof createModelRuntime>["complete"]>>,
+): { ok: true; value: JudgeOutput } | { ok: false; reason: string } {
+  const structured = extractStructuredOutput(response, { validate: validateJudgeOutput });
+  if (structured.ok) return { ok: true, value: structured.value as JudgeOutput };
+
+  const text = response.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .trim();
+  const candidates = new Set<string>([text]);
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/iu)?.[1];
+  const object = text.match(/\{[\s\S]*\}/u)?.[0];
+  if (fenced) candidates.add(fenced.trim());
+  if (object) candidates.add(object);
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    for (const source of [candidate, safeJsonRepair(candidate)]) {
+      if (!source) continue;
+      try {
+        const value = JSON.parse(source) as unknown;
+        if (validateJudgeOutput(value)) return { ok: true, value: value as JudgeOutput };
+      } catch {
+        // Try the next representation or retry the model.
+      }
+    }
+  }
+  return { ok: false, reason: `${structured.reason}; raw=${compactText(text, 300)}` };
+}
+
+function safeJsonRepair(value: string): string | null {
+  try {
+    return jsonrepair(value);
+  } catch {
+    return null;
+  }
 }
 
 function buildJudgePrompt(input: {
@@ -207,6 +260,9 @@ function buildJudgePrompt(input: {
     "For each gold item, choose the single best predicted item by value meaning.",
     "Set covered=true only if the best predicted value covers the gold value's essential meaning.",
     "Return one decision for every gold_index.",
+    'Return exactly: {"decisions":[{"gold_index":0,"covered":true,"best_pred_index":1,"coverage_score":0.8,"rationale":"brief reason"}]}',
+    "best_pred_index is the integer index from Predicted memories, or null when no prediction is related.",
+    "Every decision must include all five fields: gold_index, covered, best_pred_index, coverage_score, rationale.",
     "",
     "Gold memories:",
     JSON.stringify(input.goldItems.map(renderJudgeItem), null, 2),
@@ -293,7 +349,7 @@ function normalizeDecision(
   const score = clamp01(Number(raw.coverage_score));
   return {
     gold_index: goldIndex,
-    covered: Boolean(raw.covered) && score >= threshold && bestPredIndex != null,
+    covered: score >= threshold && bestPredIndex != null,
     best_pred_index: bestPredIndex,
     coverage_score: score,
     rationale: String(raw.rationale ?? "").slice(0, 500),

@@ -74,7 +74,20 @@ export function inferConditionFromText(text: string): MemoryCondition {
 
   if (/中文|用中文|Chinese/iu.test(text)) condition.language = "chinese";
   if (/\benglish\b|英文/iu.test(text)) condition.language = "english";
+  const temporalScope = inferLocalTemporalScope(text);
+  if (temporalScope) condition.custom = { ...(condition.custom ?? {}), temporal_scope: temporalScope };
   return normalizeMemoryCondition(condition);
+}
+
+export function inferLocalTemporalScope(text: string): string | undefined {
+  const normalized = normalizeText(text);
+  if (/\btoday\b/u.test(normalized) || /今天/u.test(text)) return "today";
+  if (/\btonight\b/u.test(normalized) || /今晚/u.test(text)) return "tonight";
+  if (/\bthis time\b/u.test(normalized) || /这一次|这次/u.test(text)) return "this_time";
+  if (/\b(?:for now|right now)\b/u.test(normalized) || /暂时|现在/u.test(text)) return "for_now";
+  if (/\bthis session\b/u.test(normalized) || /本次会话/u.test(text)) return "this_session";
+  if (/\bfor this task\b/u.test(normalized) || /当前任务|这项任务/u.test(text)) return "current_task";
+  return undefined;
 }
 
 export function normalizeText(value: string): string {

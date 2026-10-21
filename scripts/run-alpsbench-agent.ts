@@ -20,11 +20,41 @@ import {
   type ConditionalMemoryState,
   type MemoryEvent,
 } from "../src/context/memory/conditional/index.js";
+import { classifyMemorySemanticCategory } from "../src/context/memory/semanticCategory.js";
+import { shouldPromoteToConditionalPreferenceState } from "../src/context/memory/hybridMemoryPolicy.js";
+import {
+  buildStructuredEntityProfiles,
+  executeStructuredMemoryQueryPlan,
+  inferStructuredMemoryQueryPlan,
+  renderStructuredExecutionContext,
+  renderStructuredQueryPlanContext,
+  retrieveHybridStructuredMemoryStates,
+  retrieveStructuredMemoryStates,
+  structuredMemoryRetrievalBudget,
+  type StructuredMemoryKind,
+  type StructuredMemoryQueryPlan,
+  type StructuredMemoryScope,
+  type StructuredMemoryState,
+} from "../src/context/memory/structuredFacts/index.js";
 import { getPilotConfigFilePath } from "../src/pilot/index.js";
 import type { Gateway, GatewayEvent, GatewaySubmitTurnInput } from "../src/gateway/index.js";
 import { extractStructuredOutput, type CanonicalMessage, type CanonicalOutputSchema } from "../src/model/index.js";
 
 installGlobalProxy();
+
+const TASK4_ANSWER_SCHEMA: CanonicalOutputSchema = {
+  name: "alpsbench_task4_grounded_answer",
+  strict: true,
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["answer", "used_memory_fact"],
+    properties: {
+      answer: { type: "string" },
+      used_memory_fact: { type: "string" },
+    },
+  },
+};
 
 type CliOptions = {
   configPath: string;
@@ -33,6 +63,7 @@ type CliOptions = {
   split: "examples" | "dev" | "validation" | "test";
   ability?: string;
   distractors?: number;
+  offset: number;
   limit?: number;
   pilotHome?: string;
   projectRoot?: string;
@@ -46,6 +77,7 @@ type CliOptions = {
   continueOnError: boolean;
   memoryMode: "disabled" | "read_only" | "read_write";
   task1MemoryWorkflow: "direct" | "replay";
+  task1ExtractionInterval: number;
   experimentSetting:
     | "agent_only"
     | "retrieval_only"
@@ -82,8 +114,12 @@ type EpisodeTrace = {
   sessionKey: string;
   row: AlpsBenchRow;
   memoryReplay?: Task1MemoryReplayTrace;
+  task4MemoryReplay?: Task4MemoryReplayTrace;
+  task4ReadContext?: Task4ReadContextTrace;
   primary: TurnTrace;
   primaryParseError?: string;
+  selectionFinalizer?: TurnTrace;
+  selectionFinalizerParseError?: string;
   intermediate?: TurnTrace;
   intermediateParseError?: string;
   finalizer?: TurnTrace;
@@ -96,6 +132,25 @@ type EpisodeTrace = {
 type Task4Selection = {
   selected_memory_fact: string;
   selection_reason: string;
+};
+
+type Task4MemoryReplayTrace = {
+  dialogueSource: "model_input.dialogue_history" | "audit_context.conversation" | "none";
+  dialogueTurnCount: number;
+  capturedBatchCount: number;
+  capturedMessageCount: number;
+  flushStats?: Record<string, unknown>;
+  conditionalSeed?: Task1ConditionalSeedTrace;
+};
+
+type Task4ReadContextTrace = {
+  conditionalStateCount: number;
+  structuredStateCount: number;
+  entityProfileCount: number;
+  plan: JsonObject;
+  retrievedStateKeys: string[];
+  execution?: JsonObject;
+  promptContext: string;
 };
 
 type Task1MemoryReplayTrace = {
@@ -127,7 +182,8 @@ type Task1SelectiveSeedTrace = {
 };
 
 type Task1ConditionalSeedTrace = {
-  extractionMode?: "whole_dialogue" | "turnwise";
+  extractionMode?: "whole_dialogue" | "turnwise" | "windowed";
+  extractionInterval?: number;
   extractionModel?: string;
   extractedFactCount: number;
   heuristicFactCount: number;
@@ -143,6 +199,7 @@ type Task1ConditionalSeedTrace = {
   rejectedFacts?: JsonObject[];
   admittedEvents?: JsonObject[];
   stateEntries?: JsonObject[];
+  consolidation?: JsonObject;
   error?: string;
 };
 
@@ -174,6 +231,7 @@ type Task1ReplayExtractionResult = {
   model?: string;
   error?: string;
   turnExtractions?: JsonObject[];
+  consolidation?: JsonObject;
 };
 
 type Task1PredictionDiagnostics = {
@@ -200,7 +258,11 @@ async function main(): Promise<void> {
 
   const trackDir = resolveTrackDir(options);
   const inputPath = path.join(trackDir, "model_input.jsonl");
-  const rows = await readJsonl<AlpsBenchRow>(inputPath, options.limit);
+  const allRows = await readJsonl<AlpsBenchRow>(inputPath);
+  const rows = allRows.slice(
+    options.offset,
+    options.limit === undefined ? undefined : options.offset + options.limit,
+  );
   const outputPath = path.resolve(options.outputPath);
   await mkdir(path.dirname(outputPath), { recursive: true });
   const failuresPath = options.failuresPath
@@ -210,7 +272,11 @@ async function main(): Promise<void> {
   if (traceDir) {
     await mkdir(traceDir, { recursive: true });
   }
+  const projectRoot = path.resolve(options.projectRoot ?? options.alpsbenchRoot);
   if (options.reprocessTraceDir) {
+    const reprocessConditionalStore = isConditionalMemoryExperiment(options.experimentSetting)
+      ? new ConditionalMemoryStore({ pilotHome, projectRoot })
+      : undefined;
     await reprocessPredictionsFromTraces({
       rows,
       task: options.task,
@@ -218,11 +284,12 @@ async function main(): Promise<void> {
       outputPath,
       failuresPath,
       traceDir: path.resolve(options.reprocessTraceDir),
+      outputTraceDir: traceDir,
+      conditionalStore: reprocessConditionalStore,
     });
     return;
   }
   const existing = options.resume ? await readExistingPredictions(outputPath) : new Map<string, JsonObject>();
-  const projectRoot = path.resolve(options.projectRoot ?? options.alpsbenchRoot);
 
   const { gateway, registry, dispose } = createLocalGateway({
     projectRoot,
@@ -263,6 +330,8 @@ async function main(): Promise<void> {
       logProgress(index + 1, rows.length, row.benchmark_id, "run");
       const sessionKey = `alpsbench:${options.task}:${row.benchmark_id}`;
       let memoryReplay: Task1MemoryReplayTrace | undefined;
+      let task4MemoryReplay: Task4MemoryReplayTrace | undefined;
+      let task4ReadContext: Task4ReadContextTrace | undefined;
       try {
         if (selectiveStore && options.task === "task2") {
           await seedTask2InitialPreferenceState(selectiveStore, sessionKey, row);
@@ -275,12 +344,38 @@ async function main(): Promise<void> {
               row,
               selectiveStore,
               conditionalStore,
-              conditionalExtractionMode: options.experimentSetting === "conditional_memory_turnwise"
-                ? "turnwise"
-                : "whole_dialogue",
+              conditionalExtractionMode: options.task1ExtractionInterval > 1
+                ? "windowed"
+                : options.task1ExtractionInterval === 1 || options.experimentSetting === "conditional_memory_turnwise"
+                  ? "turnwise"
+                  : "whole_dialogue",
+              conditionalExtractionInterval: options.task1ExtractionInterval,
             })
           : undefined;
+        if (options.task === "task4" && process.env.PILOTDECK_ALPS_LIFECYCLE === "1") {
+          task4MemoryReplay = await replayTask4HistoryIntoMemory({
+            registry,
+            projectRoot,
+            sessionKey,
+            row,
+            conditionalStore,
+            conditionalExtractionMode: options.task1ExtractionInterval > 1
+              ? "windowed"
+              : options.task1ExtractionInterval === 1
+                ? "turnwise"
+                : "whole_dialogue",
+            conditionalExtractionInterval: options.task1ExtractionInterval,
+          });
+          if (conditionalStore) {
+            task4ReadContext = await buildTask4ReadContext({
+              store: conditionalStore,
+              sessionKey,
+              row,
+            });
+          }
+        }
         const { prediction, trace } = await runAgentEpisode(gateway, {
+          runtime: registry.resolve(projectRoot),
           row,
           sessionKey,
           projectKey: projectRoot,
@@ -288,6 +383,8 @@ async function main(): Promise<void> {
           mode: options.mode,
           task1MemoryWorkflow: options.task1MemoryWorkflow,
           memoryReplay,
+          task4MemoryReplay,
+          task4ReadContext,
         });
         predictions.push(prediction);
         await appendJsonl(outputPath, prediction);
@@ -304,14 +401,20 @@ async function main(): Promise<void> {
         if (!options.continueOnError) {
           throw error;
         }
-        predictions.push({
-          benchmark_id: row.benchmark_id,
-          memory_items: [],
-        });
-        await appendJsonl(outputPath, {
-          benchmark_id: row.benchmark_id,
-          memory_items: [],
-        });
+        const failedPrediction = row.task === "task4"
+          ? {
+              benchmark_id: row.benchmark_id,
+              answer: "",
+              used_memory_fact: "",
+              execution_failed: true,
+            }
+          : {
+              benchmark_id: row.benchmark_id,
+              memory_items: [],
+              execution_failed: true,
+            };
+        predictions.push(failedPrediction);
+        await appendJsonl(outputPath, failedPrediction);
         if (traceDir) {
           await writeTrace(traceDir, {
             benchmark_id: row.benchmark_id,
@@ -319,6 +422,8 @@ async function main(): Promise<void> {
             sessionKey,
             row,
             ...(memoryReplay ? { memoryReplay } : {}),
+            ...(task4MemoryReplay ? { task4MemoryReplay } : {}),
+            ...(task4ReadContext ? { task4ReadContext } : {}),
             primary: {
               prompt: row.task === "task1" && options.task1MemoryWorkflow === "replay"
                 ? buildTask1ReplayFinalPrompt(row)
@@ -340,6 +445,7 @@ async function main(): Promise<void> {
           task: options.task,
           split: options.split,
           numRows: rows.length,
+          offset: options.offset,
           experimentSetting: options.experimentSetting,
           memoryMode: options.memoryMode,
           task1MemoryWorkflow: options.task1MemoryWorkflow,
@@ -363,6 +469,8 @@ async function reprocessPredictionsFromTraces(input: {
   outputPath: string;
   failuresPath: string;
   traceDir: string;
+  outputTraceDir?: string;
+  conditionalStore?: ConditionalMemoryStore;
 }): Promise<void> {
   const traceFiles = await readdir(input.traceDir);
   const traceById = new Map<string, string>();
@@ -390,9 +498,24 @@ async function reprocessPredictionsFromTraces(input: {
 
     try {
       const trace = JSON.parse(await readFile(tracePath, "utf8")) as EpisodeTrace;
-      const stateFirst = buildTask1StateFirstPrediction(row, trace.memoryReplay);
+      const memoryReplay = input.conditionalStore && row.task === "task1"
+        ? await rebuildTask1ConditionalReplayFromExtractedFacts({
+            store: input.conditionalStore,
+            sessionKey: `alpsbench:task1:offline_reprocess:${row.benchmark_id}`,
+            memoryReplay: trace.memoryReplay,
+          })
+        : trace.memoryReplay;
+      const stateFirst = buildTask1StateFirstPrediction(row, memoryReplay);
       if (stateFirst) {
         predictions.push(stateFirst.value);
+        if (input.outputTraceDir) {
+          await writeTrace(input.outputTraceDir, {
+            ...trace,
+            memoryReplay,
+            prediction: stateFirst.value,
+            predictionDiagnostics: stateFirst.diagnostics,
+          });
+        }
         continue;
       }
       const response = trace.primary ?? {
@@ -448,9 +571,11 @@ function parseArgs(argv: string[]): CliOptions {
     split: "examples",
     resume: false,
     continueOnError: false,
+    offset: 0,
     experimentSetting: "agent_only",
     memoryMode: "disabled",
     task1MemoryWorkflow: "direct",
+    task1ExtractionInterval: 0,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -483,6 +608,10 @@ function parseArgs(argv: string[]): CliOptions {
       options.limit = Number(argv[++index]);
     } else if (arg.startsWith("--limit=")) {
       options.limit = Number(arg.slice("--limit=".length));
+    } else if (arg === "--offset") {
+      options.offset = Number(argv[++index]);
+    } else if (arg.startsWith("--offset=")) {
+      options.offset = Number(arg.slice("--offset=".length));
     } else if (arg === "--pilot-home") {
       options.pilotHome = argv[++index];
     } else if (arg.startsWith("--pilot-home=")) {
@@ -523,6 +652,10 @@ function parseArgs(argv: string[]): CliOptions {
       options.task1MemoryWorkflow = argv[++index] as CliOptions["task1MemoryWorkflow"];
     } else if (arg.startsWith("--task1-memory-workflow=")) {
       options.task1MemoryWorkflow = arg.slice("--task1-memory-workflow=".length) as CliOptions["task1MemoryWorkflow"];
+    } else if (arg === "--task1-extraction-interval") {
+      options.task1ExtractionInterval = Number(argv[++index]);
+    } else if (arg.startsWith("--task1-extraction-interval=")) {
+      options.task1ExtractionInterval = Number(arg.slice("--task1-extraction-interval=".length));
     } else if (arg === "--experiment-setting") {
       options.experimentSetting = argv[++index] as CliOptions["experimentSetting"];
     } else if (arg.startsWith("--experiment-setting=")) {
@@ -538,6 +671,11 @@ function parseArgs(argv: string[]): CliOptions {
   if (!options.alpsbenchRoot) throw new Error("Missing required --alpsbench-root <path>.");
   if (!options.task) throw new Error("Missing required --task <task1|task2>.");
   if (!options.outputPath) throw new Error("Missing required --output <predictions.jsonl>.");
+  const offset = options.offset ?? 0;
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error(`Invalid --offset ${String(offset)}. Expected a non-negative integer.`);
+  }
+  options.offset = offset;
   if (!["task1", "task2", "task3", "task4"].includes(String(options.task))) {
     throw new Error(`Unsupported --task ${String(options.task)}. Only task1|task2|task3|task4 are supported.`);
   }
@@ -561,6 +699,13 @@ function parseArgs(argv: string[]): CliOptions {
       `Unsupported --task1-memory-workflow ${String(options.task1MemoryWorkflow)}. Use direct|replay.`,
     );
   }
+  const task1ExtractionInterval = options.task1ExtractionInterval ?? 0;
+  if (!Number.isInteger(task1ExtractionInterval) || task1ExtractionInterval < 0) {
+    throw new Error(
+      `Invalid --task1-extraction-interval ${String(task1ExtractionInterval)}. Expected 0 or a positive integer.`,
+    );
+  }
+  options.task1ExtractionInterval = task1ExtractionInterval;
   if (options.task1MemoryWorkflow === "replay" && options.memoryMode !== "read_write") {
     options.memoryMode = "read_write";
   }
@@ -755,7 +900,8 @@ async function replayTask1DialogueIntoMemory(input: {
   row: AlpsBenchRow;
   selectiveStore?: SelectiveMemoryStore;
   conditionalStore?: ConditionalMemoryStore;
-  conditionalExtractionMode?: "whole_dialogue" | "turnwise";
+  conditionalExtractionMode?: "whole_dialogue" | "turnwise" | "windowed";
+  conditionalExtractionInterval?: number;
 }): Promise<Task1MemoryReplayTrace> {
   const runtime = input.registry.resolve(input.projectRoot);
   if (!runtime.memory) {
@@ -796,6 +942,7 @@ async function replayTask1DialogueIntoMemory(input: {
         sessionKey: input.sessionKey,
         row: input.row,
         extractionMode: input.conditionalExtractionMode ?? "whole_dialogue",
+        extractionInterval: input.conditionalExtractionInterval,
       })
     : undefined;
 
@@ -810,21 +957,305 @@ async function replayTask1DialogueIntoMemory(input: {
   };
 }
 
+async function replayTask4HistoryIntoMemory(input: {
+  registry: LocalGatewayRegistry;
+  projectRoot: string;
+  sessionKey: string;
+  row: AlpsBenchRow;
+  conditionalStore?: ConditionalMemoryStore;
+  conditionalExtractionMode: "whole_dialogue" | "turnwise" | "windowed";
+  conditionalExtractionInterval: number;
+}): Promise<Task4MemoryReplayTrace> {
+  const runtime = input.registry.resolve(input.projectRoot);
+  if (!runtime.memory) throw new Error("Task4 lifecycle replay requires memory to be enabled.");
+  const history = task4DialogueHistory(input.row.input);
+  const batches = buildTask1ReplayBatches(history.turns);
+  let capturedMessageCount = 0;
+  for (const batch of batches) {
+    capturedMessageCount += batch.length;
+    await runtime.memory.captureTurn({
+      sessionId: input.sessionKey,
+      projectRoot: input.projectRoot,
+      messages: batch,
+      errored: false,
+    });
+  }
+  const flushStats = runtime.memoryService
+    ? await runtime.memoryService.flush({
+      sessionKeys: [input.sessionKey],
+      reason: "alpsbench_task4_lifecycle_replay",
+    })
+    : undefined;
+  const conditionalSeed = input.conditionalStore && history.turns.length > 0
+    ? await seedTask1ReplayConditionalMemory({
+      runtime,
+      store: input.conditionalStore,
+      sessionKey: input.sessionKey,
+      row: {
+        ...input.row,
+        task: "task1",
+        input: { dialogue: history.turns },
+      },
+      extractionMode: input.conditionalExtractionMode,
+      extractionInterval: input.conditionalExtractionInterval,
+    })
+    : undefined;
+
+  return {
+    dialogueSource: history.source,
+    dialogueTurnCount: history.turns.length,
+    capturedBatchCount: batches.length,
+    capturedMessageCount,
+    ...(flushStats ? { flushStats: sanitizeReplayFlushStats(flushStats) } : {}),
+    ...(conditionalSeed ? { conditionalSeed } : {}),
+  };
+}
+
+function task4DialogueHistory(input: JsonObject): {
+  source: Task4MemoryReplayTrace["dialogueSource"];
+  turns: Task1DialogueTurn[];
+} {
+  const modelInput = input.model_input;
+  const modelDialogue = modelInput && typeof modelInput === "object" && !Array.isArray(modelInput)
+    ? (modelInput as Record<string, unknown>).dialogue_history
+    : undefined;
+  const modelTurns = normalizeTask4DialogueHistory(modelDialogue);
+  if (modelTurns.length > 0) {
+    return { source: "model_input.dialogue_history", turns: modelTurns };
+  }
+
+  const auditContext = input.audit_context;
+  const auditConversation = auditContext && typeof auditContext === "object" && !Array.isArray(auditContext)
+    ? (auditContext as Record<string, unknown>).conversation
+    : undefined;
+  const auditTurns = normalizeTask4DialogueHistory(auditConversation);
+  if (auditTurns.length > 0) {
+    return { source: "audit_context.conversation", turns: auditTurns };
+  }
+  return { source: "none", turns: [] };
+}
+
+function normalizeTask4DialogueHistory(dialogue: unknown): Task1DialogueTurn[] {
+  if (!Array.isArray(dialogue)) return [];
+  return dedupeTask1DialogueTurns(
+    dialogue
+      .map((turn) => normalizeTask1DialogueTurn(turn))
+      .filter((turn): turn is Task1DialogueTurn => Boolean(turn)),
+  );
+}
+
+async function buildTask4ReadContext(input: {
+  store: ConditionalMemoryStore;
+  sessionKey: string;
+  row: AlpsBenchRow;
+}): Promise<Task4ReadContextTrace> {
+  const conditionalStates = await input.store.readStates(input.sessionKey);
+  const structuredStates = conditionalStates
+    .filter((state) => ["active", "session_exception", "pending", "weakened"].includes(state.status))
+    .map(structuredStateFromConditionalState);
+  const query = String(task4CurrentQueryInput(input.row.input).query ?? "").trim();
+  const plan = validateTask4QueryPlan(inferStructuredMemoryQueryPlan({ question: query }));
+  const profiles = buildStructuredEntityProfiles(structuredStates);
+  const retrieved = plan.shouldExecute
+    ? retrieveHybridStructuredMemoryStates(
+        structuredStates,
+        plan,
+        structuredMemoryRetrievalBudget(plan),
+      )
+    : retrieveStructuredMemoryStates(structuredStates, plan.query, 8);
+  const execution = plan.shouldExecute
+    ? executeStructuredMemoryQueryPlan({
+        states: structuredStates,
+        plan,
+        useEntityProfiles: true,
+      })
+    : undefined;
+  const executionContext = renderStructuredExecutionContext(execution);
+  const retrievalContext = plan.shouldExecute
+    ? renderStructuredQueryPlanContext(plan, retrieved)
+    : renderStructuredMemoryContextForTask4(retrieved.map((item) => item.state));
+  const promptContext = [
+    `Structured query plan: operation=${plan.operation}; should_execute=${String(plan.shouldExecute)}; confidence=${plan.confidence.toFixed(2)}`,
+    executionContext,
+    retrievalContext,
+  ].filter(Boolean).join("\n\n");
+
+  return {
+    conditionalStateCount: conditionalStates.length,
+    structuredStateCount: structuredStates.length,
+    entityProfileCount: profiles.length,
+    plan: {
+      operation: plan.operation,
+      shouldExecute: plan.shouldExecute,
+      confidence: plan.confidence,
+      reasons: plan.reasons,
+      ...(plan.targetAttribute ? { targetAttribute: plan.targetAttribute } : {}),
+    },
+    retrievedStateKeys: retrieved.map((item) => item.state.stateKey),
+    ...(execution ? { execution: JSON.parse(JSON.stringify(execution)) as JsonObject } : {}),
+    promptContext,
+  };
+}
+
+function validateTask4QueryPlan(plan: StructuredMemoryQueryPlan): StructuredMemoryQueryPlan {
+  const attribute = String(plan.targetAttribute ?? plan.query.attribute ?? "").trim();
+  const attributeParts = attribute.split(/[_\s]+/u).filter(Boolean);
+  const invalidDirectAttribute = plan.operation === "direct_lookup"
+    && (attribute.length > 80 || attributeParts.length > 10);
+  if (!invalidDirectAttribute && plan.operation !== "unsupported") return plan;
+
+  return {
+    operation: "abstract",
+    shouldExecute: true,
+    confidence: invalidDirectAttribute ? 0.68 : 0.55,
+    query: {
+      ...plan.query,
+      attribute: undefined,
+    },
+    reasons: [
+      ...plan.reasons,
+      invalidDirectAttribute ? "invalid_sentence_as_attribute" : "personalization_fallback",
+    ],
+    abstraction: {
+      domain: "general",
+      output: "preference",
+    },
+  };
+}
+
+function structuredStateFromConditionalState(state: ConditionalMemoryState): StructuredMemoryState {
+  const history = state.history.map((item) => ({
+    value: item.value,
+    canonicalValue: canonicalTask4StateValue(item.value),
+    evidence: item.evidence,
+    sourceTurnId: item.eventId,
+    sourceRole: "user",
+    confidence: item.confidence,
+    createdAt: item.createdAt,
+    operation: structuredOperationFromConditional(item.operation),
+    effective: item.status === "active" || item.status === "session_exception",
+  }));
+  const latest = history.at(-1);
+  return {
+    stateKey: state.stateId,
+    kind: structuredKindFromConditional(state),
+    condition: {
+      subject: task4StructuredSubject(state),
+      attribute: state.axis || "general",
+      scope: structuredScopeFromConditional(state.scope),
+      ...(state.conditionSignature && state.conditionSignature !== "general"
+        ? { context: state.conditionSignature }
+        : {}),
+    },
+    value: state.value,
+    canonicalValue: canonicalTask4StateValue(state.value),
+    status: state.status === "active" || state.status === "session_exception"
+      ? "active"
+      : state.status === "pending"
+        ? "pending"
+        : "conflicted",
+    confidence: state.confidence,
+    evidenceCount: state.evidenceCount,
+    sourceFactIds: [...state.sourceEventIds],
+    activeSourceFactIds: state.status === "active" || state.status === "session_exception"
+      ? [...state.sourceEventIds]
+      : [],
+    lastSeenAt: state.lastSeenAt,
+    history,
+    transitions: state.history.map((item) => ({
+      operation: structuredOperationFromConditional(item.operation),
+      toValue: item.value,
+      evidence: item.evidence,
+      sourceTurnId: item.eventId,
+      createdAt: item.createdAt,
+      reason: item.reason,
+    })),
+    ...(latest && history.length > 1
+      ? {
+          previousValues: history.slice(0, -1).map((item) => ({
+            value: item.value,
+            canonicalValue: item.canonicalValue,
+            evidence: item.evidence,
+            sourceTurnId: item.sourceTurnId,
+            replacedAt: latest.createdAt,
+          })),
+        }
+      : {}),
+  };
+}
+
+function structuredKindFromConditional(state: ConditionalMemoryState): StructuredMemoryKind {
+  if (state.polarity === "constraint") return "constraint";
+  if (state.polarity === "need") return "goal";
+  if (["prefer", "disprefer", "interest"].includes(state.polarity)) return "preference";
+  return "fact";
+}
+
+function structuredScopeFromConditional(scope: ConditionalMemoryState["scope"]): StructuredMemoryScope {
+  if (scope === "session") return "session";
+  if (scope === "task_local") return "task_local";
+  return "long_term";
+}
+
+function structuredOperationFromConditional(
+  operation: ConditionalMemoryState["history"][number]["operation"],
+): "create" | "reinforce" | "update" | "exception" | "conflict" {
+  if (operation === "update") return "update";
+  if (operation === "exception") return "exception";
+  if (operation === "negate") return "conflict";
+  if (operation === "reinforce" || operation === "ignore") return "reinforce";
+  return "create";
+}
+
+function task4StructuredSubject(state: ConditionalMemoryState): string {
+  const custom = state.condition.custom ?? {};
+  return custom.subject || custom.entity || custom.person || "user";
+}
+
+function canonicalTask4StateValue(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+function renderStructuredMemoryContextForTask4(states: StructuredMemoryState[]): string {
+  if (states.length === 0) return "";
+  return [
+    "Retrieved structured memory candidates:",
+    ...states.map((state, index) => {
+      const context = state.condition.context ? ` | condition=${state.condition.context}` : "";
+      return `${index + 1}. ${state.condition.subject}.${state.condition.attribute} = ${state.value}${context}`;
+    }),
+  ].join("\n");
+}
+
 async function seedTask1ReplayConditionalMemory(input: {
   runtime: LocalGatewayRuntime;
   store: ConditionalMemoryStore;
   sessionKey: string;
   row: AlpsBenchRow;
-  extractionMode?: "whole_dialogue" | "turnwise";
+  extractionMode?: "whole_dialogue" | "turnwise" | "windowed";
+  extractionInterval?: number;
 }): Promise<Task1ConditionalSeedTrace> {
   const extractionMode = input.extractionMode ?? "whole_dialogue";
-  const extracted = extractionMode === "turnwise"
-    ? await extractTask1ReplayMemoryFactsTurnwise(input.runtime, input.row)
-    : await extractTask1ReplayMemoryFacts(input.runtime, input.row);
+  const extractionInterval = extractionMode === "windowed"
+    ? Math.max(2, input.extractionInterval ?? 5)
+    : extractionMode === "turnwise"
+      ? 1
+      : 0;
+  const extracted = extractionMode === "windowed"
+    ? await extractTask1ReplayMemoryFactsWindowed(input.runtime, input.row, extractionInterval)
+    : extractionMode === "turnwise"
+      ? await extractTask1ReplayMemoryFactsTurnwise(input.runtime, input.row)
+      : await extractTask1ReplayMemoryFacts(input.runtime, input.row);
   const heuristicFacts: Task1ReplayMemoryFact[] = [];
-  const candidateFacts = dedupeTask1ReplayFacts([...extracted.facts, ...heuristicFacts]);
+  const allCandidateFacts = dedupeTask1ReplayFacts([...extracted.facts, ...heuristicFacts]);
+  const candidateFacts = process.env.PILOTDECK_CONDITIONAL_STATE_POLICY === "preference_only"
+    ? allCandidateFacts.filter((fact) => shouldPromoteToConditionalPreferenceState({
+        axis: fact.dimension,
+        polarity: polarityFromTask1ReplayFact(fact),
+      }))
+    : allCandidateFacts;
   const admission = selectTask1ReplayFactsForConditionalAdmission(candidateFacts, {
-    maxFacts: extractionMode === "turnwise" ? 24 : 16,
+    maxFacts: task1ReplayAdmissionCap(extractionMode),
   });
   const facts = admission.accepted;
   const nowIso = new Date().toISOString();
@@ -838,6 +1269,7 @@ async function seedTask1ReplayConditionalMemory(input: {
 
   return {
     extractionMode,
+    extractionInterval,
     ...(extracted.model ? { extractionModel: extracted.model } : {}),
     extractedFactCount: extracted.facts.length,
     heuristicFactCount: heuristicFacts.length,
@@ -857,8 +1289,69 @@ async function seedTask1ReplayConditionalMemory(input: {
     })),
     admittedEvents: events.map(traceItemFromConditionalEvent),
     stateEntries: states.map(traceItemFromConditionalState),
+    ...(extracted.consolidation ? { consolidation: extracted.consolidation } : {}),
     ...(extracted.error ? { error: extracted.error } : {}),
   };
+}
+
+async function rebuildTask1ConditionalReplayFromExtractedFacts(input: {
+  store: ConditionalMemoryStore;
+  sessionKey: string;
+  memoryReplay?: Task1MemoryReplayTrace;
+}): Promise<Task1MemoryReplayTrace | undefined> {
+  const memoryReplay = input.memoryReplay;
+  const seed = memoryReplay?.conditionalSeed;
+  if (!memoryReplay || !seed || !Array.isArray(seed.extractedFacts)) return memoryReplay;
+
+  const extractedFacts = dedupeTask1ReplayFacts(sanitizeTask1ReplayMemoryFacts(seed.extractedFacts));
+  const candidateFacts = process.env.PILOTDECK_CONDITIONAL_STATE_POLICY === "preference_only"
+    ? extractedFacts.filter((fact) => shouldPromoteToConditionalPreferenceState({
+        axis: fact.dimension,
+        polarity: polarityFromTask1ReplayFact(fact),
+      }))
+    : extractedFacts;
+  const admission = selectTask1ReplayFactsForConditionalAdmission(candidateFacts, {
+    maxFacts: task1ReplayAdmissionCap(seed.extractionMode ?? "whole_dialogue"),
+  });
+  const nowIso = new Date().toISOString();
+  const events = admission.accepted
+    .filter((fact) => !looksLikeTask1RuntimeFact(fact))
+    .map((fact) => conditionalEventFromTask1ReplayFact(input.store, input.sessionKey, fact, nowIso))
+    .filter((event): event is MemoryEvent => Boolean(event));
+
+  await input.store.appendEvents(input.sessionKey, events);
+  const states = await input.store.rebuildStates(input.sessionKey);
+  return {
+    ...memoryReplay,
+    conditionalSeed: {
+      ...seed,
+      extractedFactCount: extractedFacts.length,
+      candidateFactCount: candidateFacts.length,
+      seededFactCount: admission.accepted.length,
+      rejectedFactCount: admission.rejected.length,
+      eventCount: events.length,
+      stateCount: states.length,
+      extractedFacts: extractedFacts.map(traceItemFromReplayFact),
+      seededFacts: admission.accepted.map(traceItemFromReplayFact),
+      rejectedFacts: admission.rejected.slice(0, 80).map((item) => ({
+        ...traceItemFromReplayFact(item.fact),
+        admissionReason: item.reason,
+        admissionScore: item.score,
+      })),
+      admittedEvents: events.map(traceItemFromConditionalEvent),
+      stateEntries: states.map(traceItemFromConditionalState),
+    },
+  };
+}
+
+function task1ReplayAdmissionCap(
+  extractionMode: "whole_dialogue" | "turnwise" | "windowed",
+): number {
+  const configured = Number(process.env.PILOTDECK_TASK1_ADMISSION_CAP ?? "");
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.max(1, Math.floor(configured));
+  }
+  return extractionMode === "whole_dialogue" ? 16 : 36;
 }
 
 function conditionalEventFromTask1ReplayFact(
@@ -933,6 +1426,7 @@ function conditionFromTask1ReplayFact(fact: Task1ReplayMemoryFact): MemoryEvent[
 function polarityFromTask1ReplayFact(fact: Task1ReplayMemoryFact): MemoryEvent["polarity"] {
   const dimension = fact.dimension.toLowerCase();
   const value = fact.value.toLowerCase();
+  if (fact.source_kind === "user_constraint") return "constraint";
   if (/dislike|avoid|do not|don't|不喜欢|不要|避免/iu.test(value)) return "disprefer";
   if (dimension.includes("need")) return "need";
   if (dimension.includes("curiosity") || dimension.includes("interest")) return "interest";
@@ -1069,6 +1563,7 @@ function traceItemFromConditionalEvent(event: MemoryEvent): JsonObject {
 }
 
 function traceItemFromConditionalState(state: ConditionalMemoryState): JsonObject {
+  const latestEvidence = state.history.at(-1)?.evidence;
   return {
     condition: state.condition,
     conditionSignature: state.conditionSignature,
@@ -1087,6 +1582,7 @@ function traceItemFromConditionalState(state: ConditionalMemoryState): JsonObjec
     strength: state.strength,
     confidence: state.confidence,
     evidenceCount: state.evidenceCount,
+    ...(latestEvidence ? { evidence: latestEvidence } : {}),
     lastSeenAt: state.lastSeenAt,
   };
 }
@@ -1138,6 +1634,10 @@ const TASK1_REPLAY_MEMORY_FACTS_SCHEMA: CanonicalOutputSchema = {
                 "need",
                 "opinion",
                 "curiosity",
+                "personal_event",
+                "health_context",
+                "possession",
+                "project_context",
                 "task_topic",
               ],
             },
@@ -1211,6 +1711,22 @@ async function extractTask1ReplayMemoryFactsTurnwise(
   runtime: LocalGatewayRuntime,
   row: AlpsBenchRow,
 ): Promise<Task1ReplayExtractionResult> {
+  return extractTask1ReplayMemoryFactsByInterval(runtime, row, 1);
+}
+
+async function extractTask1ReplayMemoryFactsWindowed(
+  runtime: LocalGatewayRuntime,
+  row: AlpsBenchRow,
+  interval: number,
+): Promise<Task1ReplayExtractionResult> {
+  return extractTask1ReplayMemoryFactsByInterval(runtime, row, Math.max(2, interval));
+}
+
+async function extractTask1ReplayMemoryFactsByInterval(
+  runtime: LocalGatewayRuntime,
+  row: AlpsBenchRow,
+  interval: number,
+): Promise<Task1ReplayExtractionResult> {
   const modelRef = resolveTask1ReplayExtractorModel(runtime);
   const modelLabel = `${modelRef.provider}/${modelRef.model}`;
   const turns = collectTask1DialogueTurns(row.input);
@@ -1220,33 +1736,86 @@ async function extractTask1ReplayMemoryFactsTurnwise(
   const allFacts: Task1ReplayMemoryFact[] = [];
   const turnExtractions: JsonObject[] = [];
   const errors: string[] = [];
+  const useCompactProtocol = !task1ReplayModelSupportsJsonSchema(runtime, modelRef);
+  const windows: Array<typeof userTurnIndexes> = [];
+  for (let start = 0; start < userTurnIndexes.length; start += interval) {
+    windows.push(userTurnIndexes.slice(start, start + interval));
+  }
 
-  for (const item of userTurnIndexes) {
-    const prompt = buildTask1ReplayTurnwiseExtractionPrompt(row, turns, item.index);
+  for (const windowItems of windows) {
+    const firstItem = windowItems[0];
+    const item = windowItems[windowItems.length - 1];
+    if (!firstItem || !item) continue;
+    const prompt = useCompactProtocol
+      ? interval === 1
+        ? buildTask1CompactTurnwiseExtractionPrompt(row, turns, item.index)
+        : buildTask1CompactWindowExtractionPrompt(row, turns, firstItem.index, item.index)
+      : interval === 1
+        ? buildAlpsBenchTask1TurnwiseExtractionPrompt(row, turns, item.index)
+        : buildAlpsBenchTask1WindowExtractionPrompt(row, turns, firstItem.index, item.index);
+    const sourceFallback = windowItems
+      .map((entry) => compactTask1TurnText(entry.turn.text, "user"))
+      .join("\n")
+      .slice(0, 500);
     try {
-      const response = await callTask1ReplayExtractor(runtime, modelRef, prompt);
-      const parsed = parseTask1ReplayExtractorResponse(response);
+      const response = useCompactProtocol
+        ? await callTask1CompactExtractor(runtime, modelRef, prompt)
+        : await callTask1ReplayExtractor(runtime, modelRef, prompt);
+      let parsed = useCompactProtocol
+        ? parseTask1CompactExtractorResponse(response)
+        : parseTask1ReplayExtractorResponse(response);
+      let retried = false;
+      if (parsed.error) {
+        const retryPrompt = [
+          prompt,
+          "",
+          useCompactProtocol
+            ? 'Retry instruction: return exactly {"memories":[]} using only condition, kind, memory, and evidence.'
+            : "Retry instruction: return exactly one JSON object with a memory_events array.",
+          "Use no markdown, comments, explanation, or alternative key names.",
+        ].join("\n");
+        const retry = useCompactProtocol
+          ? await callTask1CompactExtractor(runtime, modelRef, retryPrompt, "retry")
+          : await callTask1ReplayExtractor(runtime, modelRef, retryPrompt, "retry");
+        const retryParsed = useCompactProtocol
+          ? parseTask1CompactExtractorResponse(retry)
+          : parseTask1ReplayExtractorResponse(retry);
+        parsed = retryParsed.facts.length > 0 || !retryParsed.error ? retryParsed : {
+          ...retryParsed,
+          error: `${parsed.error}; retry: ${retryParsed.error ?? "empty"}`,
+          rawText: retryParsed.rawText || parsed.rawText,
+        };
+        retried = true;
+      }
       const facts = parsed.facts.map((fact) => ({
         ...fact,
-        source_text: fact.source_text || compactTask1TurnText(item.turn.text, "user").slice(0, 500),
+        source_text: fact.source_text || sourceFallback,
       }));
       allFacts.push(...facts);
-      if (parsed.error) errors.push(`turn ${item.index}: ${parsed.error}`);
+      if (parsed.error) errors.push(`window ${firstItem.index}-${item.index}: ${parsed.error}`);
       turnExtractions.push({
         turnIndex: item.index,
         utteranceIndex: item.turn.utteranceIndex ?? item.index,
-        sourceText: compactTask1TurnText(item.turn.text, "user").slice(0, 500),
+        windowStartTurnIndex: firstItem.index,
+        windowEndTurnIndex: item.index,
+        userTurnCount: windowItems.length,
+        sourceText: sourceFallback,
         factCount: facts.length,
         facts: facts.map(traceItemFromReplayFact),
+        retried,
+        ...(parsed.rawText ? { rawOutput: parsed.rawText.slice(0, 2_000) } : {}),
         ...(parsed.error ? { error: parsed.error } : {}),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      errors.push(`turn ${item.index}: ${message}`);
+      errors.push(`window ${firstItem.index}-${item.index}: ${message}`);
       turnExtractions.push({
         turnIndex: item.index,
         utteranceIndex: item.turn.utteranceIndex ?? item.index,
-        sourceText: compactTask1TurnText(item.turn.text, "user").slice(0, 500),
+        windowStartTurnIndex: firstItem.index,
+        windowEndTurnIndex: item.index,
+        userTurnCount: windowItems.length,
+        sourceText: sourceFallback,
         factCount: 0,
         facts: [],
         error: message,
@@ -1254,12 +1823,256 @@ async function extractTask1ReplayMemoryFactsTurnwise(
     }
   }
 
+  const rawFacts = dedupeTask1ReplayFacts(allFacts);
+  const shouldConsolidate = process.env.PILOTDECK_ALPS_TASK1_CONSOLIDATE === "1";
+  const consolidated = shouldConsolidate
+    ? await consolidateTask1ReplayMemoryFacts(runtime, modelRef, rawFacts)
+    : undefined;
+  const finalFacts = consolidated && consolidated.facts.length > 0 ? consolidated.facts : rawFacts;
   return {
-    facts: dedupeTask1ReplayFacts(allFacts),
+    facts: finalFacts,
     model: modelLabel,
     turnExtractions,
+    ...(shouldConsolidate
+      ? {
+          consolidation: {
+            enabled: true,
+            inputCount: rawFacts.length,
+            outputCount: finalFacts.length,
+            usedFallback: !consolidated || consolidated.facts.length === 0,
+            ...(consolidated?.error ? { error: consolidated.error } : {}),
+            ...(consolidated?.rawText ? { rawOutput: consolidated.rawText.slice(0, 4_000) } : {}),
+          },
+        }
+      : {}),
     ...(errors.length > 0 ? { error: errors.slice(0, 8).join("; ") } : {}),
   };
+}
+
+async function callTask1CompactExtractor(
+  runtime: LocalGatewayRuntime,
+  modelRef: { provider: string; model: string },
+  prompt: string,
+  attempt: "initial" | "retry" = "initial",
+): Promise<Awaited<ReturnType<LocalGatewayRuntime["model"]["complete"]>>> {
+  return runtime.model.complete({
+    provider: modelRef.provider,
+    model: modelRef.model,
+    systemPrompt: [
+      "You extract user memories for a long-term agent memory system.",
+      "Return JSON only. Do not explain or answer the user's request.",
+      "For each supported memory, output only condition, kind, memory, and evidence.",
+      "The memory field must be one complete, concise, user-centered English proposition.",
+      "Translate meaning into English but preserve names. Evidence must quote the current user turn in its original language.",
+      "Never output knowledge learned from an assistant response.",
+      attempt === "retry" ? "This is a format retry. Follow the exact JSON shape." : "",
+    ].filter(Boolean).join("\n"),
+    messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+    maxOutputTokens: 2000,
+    temperature: 0,
+    thinking: { enabled: false },
+    stream: false,
+  });
+}
+
+function buildTask1CompactTurnwiseExtractionPrompt(
+  row: AlpsBenchRow,
+  turns: Task1DialogueTurn[],
+  currentIndex: number,
+): string {
+  const current = turns[currentIndex];
+  return [
+    "Extract memories supported by CURRENT_USER_TURN.",
+    "Previous context may resolve references or repeated behavior, but evidence must come from CURRENT_USER_TURN.",
+    "Do not solve the request. Record what the turn reveals about the user.",
+    "Use kind: preference, fact, goal, constraint, interest, or relationship.",
+    "Use a lowercase English snake_case condition describing when the memory applies.",
+    "Memory must be a complete English proposition such as:",
+    "- The user prefers quiet, less crowded travel destinations.",
+    "- The user is curious about how a software library works.",
+    "- Valera is the user's friend.",
+    "- The user wants novel recommendations in a reading app.",
+    "Do not output bare keywords, prices, dates, place names, emotions, or topic fragments when a complete proposition is supported.",
+    "A request to explain or learn X is an interest/goal about X, not factual knowledge about X.",
+    "A request for recommendations is an interest/goal about those recommendations.",
+    "A destination, budget, date, or requested technology is task context, not user identity.",
+    "One-off task details may be goal/constraint memories only when useful under their task condition.",
+    "Return exactly this shape with no markdown:",
+    '{"memories":[{"condition":"context_name","kind":"preference","memory":"The user prefers ...","evidence":"exact current-turn phrase"}]}',
+    'If there is no user memory, return {"memories":[]}.',
+    "",
+    `benchmark_id: ${row.benchmark_id}`,
+    `current_turn_index: ${currentIndex}`,
+    `current_utterance_index: ${current?.utteranceIndex ?? currentIndex}`,
+    "",
+    formatTask1TurnwiseLocalContext(turns, currentIndex),
+  ].join("\n");
+}
+
+function buildTask1CompactWindowExtractionPrompt(
+  row: AlpsBenchRow,
+  turns: Task1DialogueTurn[],
+  startIndex: number,
+  endIndex: number,
+): string {
+  return [
+    "Extract every independent user memory supported by a USER_TARGET turn in the target window.",
+    "CONTEXT_ONLY turns may resolve references but must not be extracted again.",
+    "Do not solve requests or copy assistant knowledge.",
+    "Use kind: preference, fact, goal, constraint, interest, or relationship.",
+    "Use a lowercase English snake_case condition describing when the memory applies.",
+    "Memory must be one complete, concise, user-centered English proposition.",
+    "Keep separate facts separate. Preserve names, values, negation, comparison direction, and conditions.",
+    "Evidence must quote one USER_TARGET turn in its original language.",
+    "Return exactly this shape with no markdown:",
+    '{"memories":[{"condition":"context_name","kind":"preference","memory":"The user prefers ...","evidence":"exact target-window phrase"}]}',
+    'If there is no user memory, return {"memories":[]}.',
+    "",
+    `benchmark_id: ${row.benchmark_id}`,
+    `target_window: ${startIndex}-${endIndex}`,
+    "",
+    formatTask1WindowContext(turns, startIndex, endIndex),
+  ].join("\n");
+}
+
+function parseTask1CompactExtractorResponse(
+  response: Awaited<ReturnType<LocalGatewayRuntime["model"]["complete"]>>,
+): { facts: Task1ReplayMemoryFact[]; error?: string; rawText?: string } {
+  const text = response.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .trim();
+  try {
+    const payload = parseJsonObject(text);
+    const rows = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload.memories)
+        ? payload.memories
+        : Array.isArray(payload.memory_items)
+          ? payload.memory_items
+          : undefined;
+    if (!rows) return { facts: [], error: "compact_schema_mismatch", rawText: text };
+    const facts = rows
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item))
+      .map(task1CompactMemoryToFact)
+      .filter((fact): fact is Task1ReplayMemoryFact => Boolean(fact));
+    const deduped = dedupeTask1ReplayFacts(facts);
+    if (deduped.some((fact) => compactValueNeedsEnglishRetry(fact.value))) {
+      return { facts: deduped, error: "compact_non_english_value", rawText: text };
+    }
+    return { facts: deduped, rawText: text };
+  } catch (error) {
+    return {
+      facts: [],
+      error: `compact_invalid_json:${error instanceof Error ? error.message : String(error)}`,
+      rawText: text,
+    };
+  }
+}
+
+function compactValueNeedsEnglishRetry(value: string): boolean {
+  const letters = [...value].filter((char) => /\p{L}/u.test(char));
+  if (letters.length < 4) return false;
+  const nonLatin = letters.filter((char) => !/\p{Script=Latin}/u.test(char)).length;
+  return nonLatin / letters.length > 0.35;
+}
+
+function task1CompactMemoryToFact(row: Record<string, unknown>): Task1ReplayMemoryFact | undefined {
+  const value = String(row.memory ?? row.value ?? "").trim().replace(/\s+/gu, " ");
+  const evidence = String(row.evidence ?? row.evidence_span ?? "").trim().replace(/\s+/gu, " ");
+  if (!value || !evidence) return undefined;
+  const kind = String(row.kind ?? "fact").trim().toLowerCase();
+  const dimension = task1CompactDimension(kind, value, evidence);
+  const predicate = task1CompactPredicate(kind);
+  const polarity = task1CompactPolarity(kind, value);
+  return task1ReplayMemoryEventToFact({
+    condition: String(row.condition ?? "").trim(),
+    axis: dimension,
+    predicate,
+    polarity,
+    value,
+    evidence_turn_id: null,
+    evidence_span: evidence,
+  });
+}
+
+function task1CompactDimension(kind: string, value: string, evidence: string): string {
+  const text = `${value} ${evidence}`.toLowerCase();
+  if (kind === "relationship") return "relationship";
+  if (kind === "interest") return "curiosity";
+  if (kind === "goal" || kind === "constraint") return "need";
+  if (kind === "preference") {
+    if (/language|english|chinese|spanish|translation|中文|英文|翻译/iu.test(text)) return "language_preference";
+    if (/format|table|heading|layout|bullet|json|csv|表格|格式|标题/iu.test(text)) return "format_preference";
+    if (/answer|response|explain|concise|detailed|tone|wording|回答|解释|简洁|详细/iu.test(text)) return "response_style";
+    return "interest";
+  }
+  if (kind === "fact") return "identity";
+  return "task_topic";
+}
+
+function task1CompactPredicate(kind: string): string {
+  if (["preference", "fact", "goal", "constraint", "interest", "relationship"].includes(kind)) return kind;
+  return "fact";
+}
+
+function task1CompactPolarity(kind: string, value: string): string {
+  if (kind === "preference") return /avoid|dislike|does not like|不喜欢|不要/iu.test(value) ? "avoid" : "prefer";
+  if (kind === "goal") return "goal";
+  if (kind === "constraint") return "constraint";
+  if (kind === "interest") return "interest";
+  return "fact";
+}
+
+async function consolidateTask1ReplayMemoryFacts(
+  runtime: LocalGatewayRuntime,
+  modelRef: { provider: string; model: string },
+  facts: Task1ReplayMemoryFact[],
+): Promise<{ facts: Task1ReplayMemoryFact[]; error?: string; rawText?: string }> {
+  if (facts.length === 0) return { facts: [] };
+  const candidates = facts.slice(0, 80).map((fact, index) => ({
+    candidate_id: index,
+    condition: fact.condition,
+    axis: fact.dimension,
+    value: fact.value,
+    evidence_span: fact.source_text,
+  }));
+  const prompt = [
+    "Perform an evidence-grounded end-of-session memory consolidation pass.",
+    "The input contains high-recall per-turn candidates. Decide which independent user memories are sufficiently supported to enter memory.",
+    "This is semantic consolidation, not a new extraction and not an importance-ranking task.",
+    "Every output must remain supported by one listed evidence_span. Never add outside knowledge or assistant claims.",
+    "Reject pure task commands, unsupported inferences, malformed fragments, and vague topic restatements without a user fact, preference, goal, constraint, relationship, experience, or project detail.",
+    "Write condition and value in concise English. Preserve proper names. Keep evidence_span in its original language.",
+    "Write value as a complete user-centered proposition, not a fragment or topic keyword.",
+    "For a relationship, include the related person/entity and relationship, for example 'Valera is the user's friend'.",
+    "For a learning or explanation request, express the user's curiosity or learning goal; do not explain the topic.",
+    "For a recommendation request, express what recommendations the user wants or is curious about.",
+    "For an explicit like/dislike, express 'prefers ...' or 'avoids ...'.",
+    "A destination, budget, date, requested technology, or project target is not user identity.",
+    "Merge semantically duplicate candidates and repeated evidence into one canonical memory.",
+    "Keep distinct facts separate even when they occur in the same turn. Keep condition-specific exceptions separate from general preferences.",
+    "Do not discard a supported memory merely because it is temporary; represent its specific condition instead.",
+    "Return every independent candidate that survives these checks. Do not target a fixed output count.",
+    "Return one JSON object with a memory_events array and no markdown.",
+    "Each event must contain condition, axis, predicate, polarity, value, evidence_turn_id, and evidence_span.",
+    "Allowed axis: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, personal_event, health_context, possession, project_context, task_topic.",
+    "Allowed predicate: preference, fact, goal, need, constraint, opinion, interest, relationship.",
+    "Allowed polarity: prefer, avoid, fact, goal, need, constraint, opinion, interest.",
+    "Use evidence_turn_id=null.",
+    "",
+    JSON.stringify({ candidates }),
+  ].join("\n");
+  try {
+    const response = await callTask1ReplayExtractor(runtime, modelRef, prompt);
+    return parseTask1ReplayExtractorResponse(response);
+  } catch (error) {
+    return {
+      facts: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 async function callTask1ReplayExtractor(
@@ -1272,9 +2085,11 @@ async function callTask1ReplayExtractor(
     provider: modelRef.provider,
     model: modelRef.model,
     systemPrompt: [
-      "You are a memory extraction component inside an agent memory system.",
+      "You are the AlpsBench Task1 memory extraction component inside an agent memory system.",
       "Extract high-recall conditional user-memory candidates from the replayed dialogue only.",
       "Represent every candidate as a conditional memory atom: under condition C, the user has memory point P.",
+      "Condition and value are canonical fields: always write them in concise English, translating the user's meaning when needed. Preserve names and exact evidence in its source language.",
+      "Never turn an assistant explanation or outside knowledge into a user memory. A request to explain, learn, compare, or recommend X expresses the user's goal or curiosity about X, not factual knowledge about X.",
       "Do not decide final persistence. The controller will classify, filter, and store candidates later.",
       "Ignore assistant answers except as context for interpreting user statements.",
       "Ignore system, project, benchmark, cwd, file path, platform, and runtime metadata.",
@@ -1293,42 +2108,72 @@ async function callTask1ReplayExtractor(
     temperature: 0,
     thinking: { enabled: false },
     stream: false,
-    outputSchema: TASK1_REPLAY_MEMORY_FACTS_SCHEMA,
+    ...(task1ReplayModelSupportsJsonSchema(runtime, modelRef)
+      ? { outputSchema: TASK1_REPLAY_MEMORY_FACTS_SCHEMA }
+      : {}),
   });
+}
+
+function task1ReplayModelSupportsJsonSchema(
+  runtime: LocalGatewayRuntime,
+  modelRef: { provider: string; model: string },
+): boolean {
+  const modelConfig = runtime.snapshot.config.model.providers[modelRef.provider]?.models[modelRef.model];
+  return modelConfig?.capabilities.supportsJsonSchema === true;
 }
 
 function parseTask1ReplayExtractorResponse(
   response: Awaited<ReturnType<LocalGatewayRuntime["model"]["complete"]>>,
-): { facts: Task1ReplayMemoryFact[]; error?: string } {
+): { facts: Task1ReplayMemoryFact[]; error?: string; rawText?: string } {
+  const text = response.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .trim();
   const parsed = extractStructuredOutput(response, { validate: validateTask1ReplayMemoryOutput });
   if (parsed.ok) {
     return {
       facts: task1ReplayMemoryEventsToFacts((parsed.value as { memory_events: unknown[] }).memory_events),
+      ...(text ? { rawText: text } : {}),
     };
   }
-
-  const text = response.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("\n");
   try {
     const fallback = parseJsonObject(text);
-    if (Array.isArray(fallback.memory_events)) {
+    const events = task1ReplayEventArrayFromPayload(fallback);
+    if (events) {
       return {
-        facts: task1ReplayMemoryEventsToFacts(fallback.memory_events),
-        error: parsed.reason,
+        facts: task1ReplayMemoryEventsToFacts(events),
+        rawText: text,
       };
     }
     return {
       facts: sanitizeTask1ReplayMemoryFacts(Array.isArray(fallback.memory_facts) ? fallback.memory_facts : []),
       error: parsed.reason,
+      rawText: text,
     };
   } catch (error) {
     return {
       facts: [],
       error: `${parsed.reason}:${error instanceof Error ? error.message : String(error)}`,
+      rawText: text,
     };
   }
+}
+
+function task1ReplayEventArrayFromPayload(payload: unknown): unknown[] | undefined {
+  if (Array.isArray(payload)) return payload;
+  if (!payload || typeof payload !== "object") return undefined;
+  const record = payload as Record<string, unknown>;
+  for (const key of ["memory_events", "memory_facts", "memories", "facts"]) {
+    const value = record[key];
+    if (!Array.isArray(value)) continue;
+    if (value.length === 0) return value;
+    const first = value[0];
+    if (!first || typeof first !== "object" || Array.isArray(first)) continue;
+    const item = first as Record<string, unknown>;
+    if ("axis" in item || "predicate" in item || "polarity" in item || "evidence_span" in item) return value;
+  }
+  return undefined;
 }
 
 function resolveTask1ReplayExtractorModel(runtime: LocalGatewayRuntime): { provider: string; model: string } {
@@ -1427,25 +2272,30 @@ function buildTask1ReplayExtractionPrompt(row: AlpsBenchRow): string {
   ].join("\n");
 }
 
-function buildTask1ReplayTurnwiseExtractionPrompt(
+function buildAlpsBenchTask1TurnwiseExtractionPrompt(
   row: AlpsBenchRow,
   turns: Task1DialogueTurn[],
   currentIndex: number,
 ): string {
   const current = turns[currentIndex];
   return [
-    "Extract conditional user-memory candidates from the CURRENT USER TURN only.",
-    "This is a high-recall online memory pass that runs once per user turn.",
+    "ALPSBENCH TASK1 EXTRACTION CONTRACT.",
+    "Extract every clearly supported user-memory candidate newly stated, repeated, confirmed, corrected, or made more specific by the CURRENT USER TURN.",
+    "This is a high-recall online pass. Do not decide whether a memory is permanent or important; later components perform admission, state updates, and selection.",
     "Every candidate must be a conditional atom: under condition C, the user has memory point P.",
-    "The extractor should not decide final persistence. Later components will classify, filter, and update memory state.",
-    "Use nearby assistant context only to resolve references, feedback, or what the user is reacting to.",
+    "Use causal history to resolve pronouns, aliases, omitted subjects, repeated requests, relationships, and what the user is reacting to.",
     "The source_text for every fact must come from the CURRENT USER TURN, not from assistant text.",
-    "If the current user turn has no user-owned memory, return {\"memory_facts\": []}.",
+    "Never copy an assistant claim into memory merely because it appears in context.",
+    "If the current user turn has no user-owned memory, return {\"memory_events\": []}.",
     "",
-    "Capture all clear user-owned conditional atoms: facts, preferences, constraints, budgets, dates, goals, needs, interests, relationships, identity/background, occupation, education, skills, location, health/life context, family context, project context, technical/design requirements, selected names, places, tools, units, inspirations, disliked wording/topics, feedback, repeated behavior, and concrete task preferences.",
-    "Do not require a fact to be permanent. A task/session detail can be a valid conditional candidate if it is user-owned and tied to a condition.",
+    "Capture all supported user-owned information, including:",
+    "- stable profile facts, preferences, habits, relationships, occupation, education, skills, location, family, possessions, and health background;",
+    "- current goals, constraints, budgets, dates, selected names, places, tools, units, project requirements, story settings, and desired output details;",
+    "- personal experiences, recent events, temporary health/life context, opinions, curiosity, feedback, and repeated interaction behavior.",
+    "Do not require permanence. Preserve a temporary or one-session detail when it is a concrete user fact under a specific condition.",
     "Prefer recall over omission. Do not extract generic knowledge, assistant answers, benchmark/runtime metadata, or task solution steps that do not reveal user-owned information.",
-    "Pasted content can contain memory. If the current turn contains the user's resume, profile, message, plan, project specification, story setup, or other user-owned material, extract the embedded user facts and constraints.",
+    "A writing, rewriting, translation, or polishing request can contain memory-bearing content. When first-person text describes the user's life, relationships, plans, preferences, health, possessions, or project, extract those embedded facts even though the outer command is a content-generation request.",
+    "Treat quoted first-person content as user-owned when the user presents it as their message, profile, plan, experience, or project; do not treat arbitrary quoted third-party material as user memory.",
     "Use source_kind=content_to_process only for arbitrary non-user-owned content that has no reusable user signal.",
     "A bare one-off command like 'write a description of X' is usually task_requirement, not memory. But repeated commands, explicit feedback, and concrete preferences like 'check grammar', 'use SI units', or 'avoid jargon' are interaction/style memories.",
     "Keep facts atomic. Do not merge unrelated names, places, constraints, or goals.",
@@ -1465,15 +2315,25 @@ function buildTask1ReplayTurnwiseExtractionPrompt(
     "",
     "Output only memory_events. Each event must contain condition, axis, predicate, polarity, value, evidence_turn_id, and evidence_span.",
     "Do not output scores, memory_class, source_kind, memory_scope, labels, or reasoning.",
-    "Use these axis values only: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, task_topic.",
+    "Use these axis values only: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, personal_event, health_context, possession, project_context, task_topic.",
     "Use these predicate values only: preference, fact, goal, need, constraint, opinion, interest, relationship.",
     "Use these polarity values only: prefer, avoid, fact, goal, need, constraint, opinion, interest.",
     "Use identity for profile-like facts such as name, location, occupation, education, skills, durable roles, and personal background.",
     "Use relationship for family, spouse/partner, friends, colleagues, community roles, and recurring social context.",
+    "Use personal_event for user-owned experiences and concrete events that are not stable identity facts.",
+    "Use health_context for symptoms, treatment, health history, and temporary or durable health circumstances.",
+    "Use possession for pets and other entities or objects the user owns or cares for.",
+    "Use project_context for concrete facts and settings of the user's ongoing project, research, application, trip, or creative work.",
     "Use interaction_preference/style dimensions for repeated commands, editing/review habits, feedback, tone, language, units, format, or how the user wants assistance.",
     "Use need for active goals, requirements, constraints, professional/application needs, technical design constraints, and project requirements.",
     "Use task_topic only after ruling out identity, relationship, preference, need, interest, curiosity, and opinion.",
-    "Store condition and value in English. Keep evidence_span close to the user's wording.",
+    "Condition and value MUST be concise English, even when the current turn is Chinese, Russian, Spanish, or another language. Keep evidence_span close to the user's original wording and language.",
+    "Represent user intent rather than domain knowledge: 'explain how library X works' becomes 'curious about how X works', not a description of X's features.",
+    "Represent recommendation requests as curiosity or a need for recommendations about the named item or domain.",
+    "For an explicit domain like, dislike, or preference, use axis=interest, predicate=preference, and polarity=prefer or avoid.",
+    "Use identity only for the user's own background, such as residence, occupation, education, skills, or durable role. A travel destination, project target, requested technology, budget, or date is not identity.",
+    "One-time budgets, dates, destinations, and requested output contents are task-scoped needs or constraints, not durable profile facts.",
+    "Do not collapse several independent facts into one broad summary. Preserve names, objects, values, negation, comparison direction, and the condition that limits each fact.",
     "",
     "Examples:",
     "- Current user turn repeats a request to check grammar or polish a professional message.",
@@ -1491,14 +2351,83 @@ function buildTask1ReplayTurnwiseExtractionPrompt(
     `current_turn_index: ${currentIndex}`,
     `current_utterance_index: ${current?.utteranceIndex ?? currentIndex}`,
     "",
-    "nearby context:",
-    formatTask1TurnwiseLocalContext(turns, currentIndex),
+    "causal context:",
+    formatAlpsBenchTask1CausalContext(turns, currentIndex),
   ].join("\n");
 }
 
+function buildAlpsBenchTask1WindowExtractionPrompt(
+  row: AlpsBenchRow,
+  turns: Task1DialogueTurn[],
+  startIndex: number,
+  endIndex: number,
+): string {
+  return [
+    "ALPSBENCH TASK1 WINDOWED EXTRACTION CONTRACT.",
+    "Extract every clearly supported user-memory candidate newly stated, repeated, corrected, or made more specific in the TARGET WINDOW.",
+    "This is a high-recall online pass over several recent user turns. Admission, persistence, updates, and final selection happen later.",
+    "Every candidate must be a conditional atom: under condition C, the user has memory point P.",
+    "Only USER_TARGET turns are evidence. CONTEXT_ONLY turns may resolve pronouns, aliases, omitted subjects, relationships, or feedback references, but must not be extracted again.",
+    "Never copy assistant claims or generic domain knowledge into user memory.",
+    "",
+    "Capture all supported user-owned information: preferences, constraints, identity, relationships, interests, habits, goals, needs, opinions, experiences, health context, possessions, and ongoing project details.",
+    "Do not require permanence. Bind temporary facts and one-session constraints to a specific condition.",
+    "Keep independent memories atomic. Preserve names, values, dates, negation, comparison direction, and scope.",
+    "A request to explain, learn, compare, or recommend X is a user goal or curiosity about X, not factual knowledge about X.",
+    "First-person material supplied as the user's profile, message, plan, experience, or project may contain user memory; arbitrary third-party quoted content does not.",
+    "",
+    "Condition must be concise lowercase English snake_case. Value must be a concise, complete, user-centered English proposition.",
+    "Use a general condition only for a clearly global preference; otherwise preserve the task, project, temporal, or situational condition.",
+    "Output one memory_events array. Each event must contain condition, axis, predicate, polarity, value, evidence_turn_id, and evidence_span.",
+    "Use axis values only: response_style, language_preference, format_preference, wording_preference, interaction_preference, identity, relationship, interest, habit, need, opinion, curiosity, personal_event, health_context, possession, project_context, task_topic.",
+    "Use predicate values only: preference, fact, goal, need, constraint, opinion, interest, relationship.",
+    "Use polarity values only: prefer, avoid, fact, goal, need, constraint, opinion, interest.",
+    "Evidence_span must quote a USER_TARGET turn in its original language. Return valid JSON only.",
+    "",
+    `benchmark_id: ${row.benchmark_id}`,
+    `session_id: ${row.session_id ?? ""}`,
+    `stratum: ${row.stratum ?? ""}`,
+    `target_window: ${startIndex}-${endIndex}`,
+    "",
+    formatTask1WindowContext(turns, startIndex, endIndex),
+  ].join("\n");
+}
+
+function formatTask1WindowContext(
+  turns: Task1DialogueTurn[],
+  startIndex: number,
+  endIndex: number,
+): string {
+  const contextStart = Math.max(0, startIndex - 2);
+  const lines: string[] = [];
+  for (let index = contextStart; index <= endIndex; index += 1) {
+    const turn = turns[index];
+    if (!turn) continue;
+    const target = index >= startIndex && turn.role === "user";
+    const marker = target ? "USER_TARGET" : "CONTEXT_ONLY";
+    const role = turn.role === "assistant" ? "assistant" : "user";
+    lines.push(`[${index} ${role} ${marker}] ${compactTask1TurnText(turn.text, role)}`);
+  }
+  return lines.join("\n\n");
+}
+
+function formatAlpsBenchTask1CausalContext(turns: Task1DialogueTurn[], currentIndex: number): string {
+  const lines: string[] = [];
+  for (let index = 0; index <= currentIndex; index += 1) {
+    const turn = turns[index];
+    if (!turn) continue;
+    const isCurrent = index === currentIndex;
+    if (turn.role === "assistant" && index < currentIndex - 1) continue;
+    const marker = isCurrent ? "CURRENT_USER_TURN" : "context_only";
+    const role = turn.role === "assistant" ? "assistant" : "user";
+    lines.push(`[${index} ${role} ${marker}] ${compactTask1TurnText(turn.text, role)}`);
+  }
+  return lines.join("\n\n");
+}
+
 function formatTask1TurnwiseLocalContext(turns: Task1DialogueTurn[], currentIndex: number): string {
-  const start = Math.max(0, currentIndex - 1);
-  const end = Math.min(turns.length - 1, currentIndex + 1);
+  const start = Math.max(0, currentIndex - 4);
+  const end = currentIndex;
   const lines: string[] = [];
   for (let index = start; index <= end; index += 1) {
     const turn = turns[index];
@@ -1609,7 +2538,7 @@ function task1ReplayMemoryClassFromEvent(predicate: string, polarity: string, di
   if (predicate === "preference" || polarity === "prefer" || polarity === "avoid" || isTask1PreferenceDimension(dimension)) {
     return "preference";
   }
-  if (dimension === "identity" || dimension === "relationship") return "primary_memory";
+  if (dimension === "identity" || dimension === "relationship" || dimension === "possession") return "primary_memory";
   return "detail_memory";
 }
 
@@ -1625,7 +2554,14 @@ function task1ReplaySourceKindFromEventParts(
   }
   if (predicate === "constraint" || polarity === "constraint") return "user_constraint";
   if (predicate === "goal" || polarity === "goal" || predicate === "need" || polarity === "need") return "user_goal";
-  if (dimension === "identity" || dimension === "relationship") return "user_owned_fact";
+  if (
+    dimension === "identity" ||
+    dimension === "relationship" ||
+    dimension === "possession" ||
+    dimension === "personal_event" ||
+    dimension === "health_context"
+  ) return "user_owned_fact";
+  if (dimension === "project_context") return "project_context";
   if (/project|design|software|research|story|novel|resume|application|travel|trip|plan|health/iu.test(`${value} ${sourceText}`)) {
     return "project_context";
   }
@@ -1639,12 +2575,19 @@ function task1ReplayMemoryScopeFromEvent(
   condition: string,
 ): string {
   const text = `${condition} ${predicate} ${polarity}`.toLowerCase();
-  if (dimension === "identity" || dimension === "relationship" || dimension === "habit") return "long_term";
+  if (dimension === "identity" || dimension === "relationship" || dimension === "habit" || dimension === "possession") return "long_term";
   if (predicate === "preference" || polarity === "prefer" || polarity === "avoid" || isTask1PreferenceDimension(dimension)) {
     return /current|this_task|one_time|temporary|today|session/u.test(text) ? "session" : "long_term";
   }
   if (predicate === "opinion" || predicate === "interest") return "long_term";
-  if (predicate === "goal" || predicate === "need" || predicate === "constraint") return "session";
+  if (
+    predicate === "goal" ||
+    predicate === "need" ||
+    predicate === "constraint" ||
+    dimension === "personal_event" ||
+    dimension === "health_context" ||
+    dimension === "project_context"
+  ) return "session";
   return "session";
 }
 
@@ -1891,14 +2834,24 @@ function task1ReplayAdmissionDecision(fact: Task1ReplayMemoryFact): {
 
   if (fact.source_kind === "task_requirement") score -= 0.35;
   if (fact.memory_scope === "task_local") score -= 0.12;
-  if (looksLikeContentProcessingRequest(text)) score -= 0.28;
-  if (looksLikeGenericTaskRequest(value, source)) score -= 0.2;
+  if (
+    looksLikeContentProcessingRequest(text) &&
+    (fact.source_kind === "task_requirement" || fact.dimension === "task_topic")
+  ) score -= 0.28;
+  if (
+    looksLikeGenericTaskRequest(value, source) &&
+    (fact.source_kind === "task_requirement" || fact.dimension === "task_topic")
+  ) score -= 0.2;
   if (looksLikeFragmentValue(value) && !isTask1ReplayStrongFragment(fact)) score -= 0.22;
   if (looksLikeProcessDetail(value)) score -= 0.08;
 
   const strongProfile =
     fact.dimension === "identity" ||
     fact.dimension === "relationship" ||
+    fact.dimension === "possession" ||
+    fact.dimension === "personal_event" ||
+    fact.dimension === "health_context" ||
+    fact.dimension === "project_context" ||
     fact.memory_class === "preference" ||
     fact.source_kind === "user_preference" ||
     fact.source_kind === "user_constraint";
@@ -1910,11 +2863,12 @@ function task1ReplayAdmissionDecision(fact: Task1ReplayMemoryFact): {
 }
 
 function task1ReplayAdmissionPriority(fact: Task1ReplayMemoryFact): number {
-  if (fact.dimension === "identity" || fact.dimension === "relationship") return 0.72;
+  if (fact.dimension === "identity" || fact.dimension === "relationship" || fact.dimension === "possession") return 0.72;
   if (fact.memory_class === "preference" || isTask1PreferenceDimension(fact.dimension)) return 0.68;
   if (fact.source_kind === "user_constraint") return 0.65;
   if (fact.source_kind === "user_goal" || fact.dimension === "need") return 0.58;
   if (fact.dimension === "habit" || fact.dimension === "opinion") return 0.55;
+  if (fact.dimension === "personal_event" || fact.dimension === "health_context" || fact.dimension === "project_context") return 0.56;
   if (fact.dimension === "interest" || fact.dimension === "curiosity") return 0.5;
   if (fact.source_kind === "project_context") return 0.46;
   if (fact.dimension === "task_topic") return 0.34;
@@ -1922,22 +2876,23 @@ function task1ReplayAdmissionPriority(fact: Task1ReplayMemoryFact): number {
 }
 
 function task1ReplayAdmissionBucket(fact: Task1ReplayMemoryFact): string {
-  if (fact.dimension === "identity" || fact.dimension === "relationship") return "profile";
+  if (fact.dimension === "identity" || fact.dimension === "relationship" || fact.dimension === "possession") return "profile";
   if (fact.memory_class === "preference" || isTask1PreferenceDimension(fact.dimension)) return "preference";
   if (fact.source_kind === "user_constraint" || fact.dimension === "need") return "need_constraint";
   if (fact.dimension === "interest" || fact.dimension === "curiosity" || fact.dimension === "habit" || fact.dimension === "opinion") {
     return "interest";
   }
   if (fact.source_kind === "project_context") return "project_context";
+  if (fact.dimension === "personal_event" || fact.dimension === "health_context" || fact.dimension === "project_context") return "project_context";
   return "task_topic";
 }
 
 function task1ReplayAdmissionBucketCap(bucket: string, maxFacts: number): number {
-  if (bucket === "profile") return Math.min(8, maxFacts);
-  if (bucket === "preference") return Math.min(8, maxFacts);
-  if (bucket === "need_constraint") return Math.min(8, maxFacts);
-  if (bucket === "interest") return Math.min(6, maxFacts);
-  if (bucket === "project_context") return Math.min(6, maxFacts);
+  if (bucket === "profile") return Math.min(12, maxFacts);
+  if (bucket === "preference") return Math.min(10, maxFacts);
+  if (bucket === "need_constraint") return Math.min(10, maxFacts);
+  if (bucket === "interest") return Math.min(8, maxFacts);
+  if (bucket === "project_context") return Math.min(12, maxFacts);
   return Math.min(3, maxFacts);
 }
 
@@ -1986,6 +2941,10 @@ function normalizeTask1ReplayDimension(raw: string): Task1ReplayMemoryFact["dime
     "need",
     "opinion",
     "curiosity",
+    "personal_event",
+    "health_context",
+    "possession",
+    "project_context",
     "task_topic",
   ]);
   return allowed.has(value) ? value : "interest";
@@ -2003,7 +2962,7 @@ function normalizeTask1ReplayMemoryClass(raw: string, dimension: string): Task1R
   ) {
     return "preference";
   }
-  if (dimension === "task_topic") return "detail_memory";
+  if (["task_topic", "personal_event", "health_context", "project_context"].includes(dimension)) return "detail_memory";
   return "primary_memory";
 }
 
@@ -2216,15 +3175,56 @@ async function runAgentTurn(
   };
 }
 
+async function runTask4DirectAnswerTurn(
+  runtime: LocalGatewayRuntime,
+  prompt: string,
+): Promise<{ assistantText: string; thinkingText: string; events: GatewayEvent[] }> {
+  const modelRef = {
+    provider: runtime.snapshot.config.agent.model.provider,
+    model: runtime.snapshot.config.agent.model.model,
+  };
+  const response = await runtime.model.complete({
+    ...modelRef,
+    systemPrompt: [
+      "You generate the final user-facing answer from an already selected long-term memory.",
+      "Do not call tools or retrieve additional information.",
+      "Return JSON only with answer and used_memory_fact.",
+    ].join("\n"),
+    messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+    maxOutputTokens: 2400,
+    temperature: 0,
+    thinking: { enabled: false },
+    stream: false,
+    ...(task1ReplayModelSupportsJsonSchema(runtime, modelRef)
+      ? { outputSchema: TASK4_ANSWER_SCHEMA }
+      : {}),
+  });
+  const assistantText = response.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .trim();
+  return { assistantText, thinkingText: "", events: [] };
+}
+
 function buildTask1StateFirstPrediction(
   row: AlpsBenchRow,
   memoryReplay: Task1MemoryReplayTrace | undefined,
 ): { value: JsonObject; diagnostics: Task1PredictionDiagnostics } | undefined {
   if (row.task !== "task1") return undefined;
   const stateEntries = memoryReplay?.conditionalSeed?.stateEntries;
-  if (!Array.isArray(stateEntries) || stateEntries.length === 0) return undefined;
+  if (!Array.isArray(stateEntries)) return undefined;
 
   const stateItems = stateEntries
+    .filter((entry) => {
+      if (process.env.PILOTDECK_CONDITIONAL_STATE_POLICY !== "preference_only") return true;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+      const state = entry as Record<string, unknown>;
+      return shouldPromoteToConditionalPreferenceState({
+        axis: String(state.dimension ?? state.axis ?? ""),
+        polarity: String(state.polarity ?? ""),
+      });
+    })
     .map((entry, index) => task1MemoryItemFromConditionalState(entry, index))
     .filter((item): item is Record<string, unknown> => !!item);
   const candidateItems = filterMemoryItems(stateItems)
@@ -2277,12 +3277,13 @@ function task1MemoryItemFromConditionalState(entry: unknown, index: number): Rec
   const strength = numericStateField(state.strength, 0.6);
   const confidence = numericStateField(state.confidence, strength);
   const score = Math.max(0, Math.min(1, (strength + confidence) / 2));
+  const sourceKind = task1SourceKindFromStatePolarity(polarity);
 
   return {
     memory_id: String(state.stateId ?? "") || `state_${index + 1}`,
     memory_class: task1MemoryClassFromState(memoryLayer, dimension, polarity),
     memory_layer: memoryLayer,
-    source_kind: task1SourceKindFromStatePolarity(polarity),
+    source_kind: sourceKind,
     memory_scope: scope || "long_term",
     reusability: Math.max(0, Math.min(1, strength)),
     should_promote: status !== "pending",
@@ -2290,7 +3291,7 @@ function task1MemoryItemFromConditionalState(entry: unknown, index: number): Rec
     dimension,
     score,
     type: task1TypeFromState(dimension, polarity),
-    label: task1LabelFromState(memoryLayer, dimension, value),
+    label: task1LabelFromState({ memoryLayer, dimension, polarity, sourceKind, value }),
     label_suggestion: task1LabelSuggestionFromState(dimension),
     value,
     reasoning: "Mapped directly from conditional memory state.",
@@ -2304,7 +3305,7 @@ function task1MemoryItemFromConditionalState(entry: unknown, index: number): Rec
 }
 
 function task1MemoryClassFromState(memoryLayer: string, dimension: string, polarity: string): string {
-  if (memoryLayer === "profile" || dimension === "identity" || dimension === "relationship") return "primary_memory";
+  if (memoryLayer === "profile" || dimension === "identity" || dimension === "relationship" || dimension === "possession") return "primary_memory";
   if (polarity === "prefer" || polarity === "disprefer" || polarity === "constraint" || isTask1PreferenceDimension(dimension)) {
     return "preference";
   }
@@ -2338,10 +3339,42 @@ function task1TypeFromState(dimension: string, polarity: string): "direct" | "in
   return "direct";
 }
 
-function task1LabelFromState(memoryLayer: string, dimension: string, value: string): string {
+function task1LabelFromState(input: {
+  memoryLayer: string;
+  dimension: string;
+  polarity: string;
+  sourceKind: string;
+  value: string;
+}): string {
+  if (process.env.PILOTDECK_TASK1_LABEL_POLICY !== "semantic_category") {
+    return task1LegacyLabelFromState(input.memoryLayer, input.dimension, input.value);
+  }
+  const category = classifyMemorySemanticCategory(input);
+  switch (category) {
+    case "profile": return "Personal_Background/Identity";
+    case "relationship": return "Social_Relationships/General";
+    case "possession": return "Possessions/General";
+    case "preference":
+      return isTask1PreferenceDimension(input.dimension)
+        ? "Preferences/Interaction_Preferences"
+        : "Preferences/General";
+    case "boundary": return "Constraints_and_Boundaries/General";
+    case "goal": return "Thoughts/Goals/Short_Term";
+    case "interest": return "Thoughts/Curiosity";
+    case "opinion": return "Thoughts/Opinions/General";
+    case "habit": return "Personal_Background/Habits";
+    case "experience": return "States_Experiences/Past_Experience";
+    case "health": return "States_Experiences/Physical_State";
+    case "project":
+    case "task_context":
+      return "UNMAPPED";
+  }
+}
+
+function task1LegacyLabelFromState(memoryLayer: string, dimension: string, value: string): string {
   const text = value.toLowerCase();
   if (dimension === "relationship") {
-    if (/\b(friend|amigo|amiga|друг)\b|朋友/iu.test(text)) return "Social_Relationships/Friends";
+    if (/\b(friend|amigo|amiga)\b|друг|朋友/iu.test(text)) return "Social_Relationships/Friends";
     if (/\b(family|cousin|mother|father|brother|sister|spouse|husband|wife|son|daughter|child|children)\b|家人|妈妈|爸爸|儿子|女儿/u.test(text)) {
       return "Social_Relationships/Family";
     }
@@ -2355,9 +3388,9 @@ function task1LabelFromState(memoryLayer: string, dimension: string, value: stri
     return "Personal_Background/Identity";
   }
   if (isTask1PreferenceDimension(dimension)) return "Preferences/Interaction_Preferences";
+  if (memoryLayer === "preference") return "UNMAPPED";
   if (dimension === "curiosity" || dimension === "interest") return "Thoughts/Curiosity";
   if (dimension === "need" && /\b(goal|want|plan|trying|would like)\b|想|希望|计划/u.test(text)) return "Thoughts/Goals/Short_Term";
-  if (memoryLayer === "preference") return "UNMAPPED";
   return "UNMAPPED";
 }
 
@@ -2393,6 +3426,7 @@ function numericStateField(value: unknown, fallback: number): number {
 async function runAgentEpisode(
   gateway: Gateway,
   input: {
+    runtime: LocalGatewayRuntime;
     row: AlpsBenchRow;
     sessionKey: string;
     projectKey: string;
@@ -2400,6 +3434,8 @@ async function runAgentEpisode(
     mode?: GatewaySubmitTurnInput["mode"];
     task1MemoryWorkflow: CliOptions["task1MemoryWorkflow"];
     memoryReplay?: Task1MemoryReplayTrace;
+    task4MemoryReplay?: Task4MemoryReplayTrace;
+    task4ReadContext?: Task4ReadContextTrace;
   },
 ): Promise<{ prediction: JsonObject; trace: EpisodeTrace }> {
   if (input.row.task === "task4") {
@@ -2499,20 +3535,23 @@ async function runAgentEpisode(
 async function runTask4Episode(
   gateway: Gateway,
   input: {
+    runtime: LocalGatewayRuntime;
     row: AlpsBenchRow;
     sessionKey: string;
     projectKey: string;
     maxTurns: number;
     mode?: GatewaySubmitTurnInput["mode"];
+    task4MemoryReplay?: Task4MemoryReplayTrace;
+    task4ReadContext?: Task4ReadContextTrace;
   },
 ): Promise<{ prediction: JsonObject; trace: EpisodeTrace }> {
-  const selectionPrompt = buildTask4SelectionPrompt(input.row);
+  const selectionPrompt = buildTask4SelectionPrompt(input.row, input.task4ReadContext);
   const selectionResponse = await runAgentTurn(gateway, {
     sessionKey: input.sessionKey,
     channelKey: "test",
     projectKey: input.projectKey,
     message: selectionPrompt,
-    maxTurns: input.maxTurns,
+    maxTurns: Math.max(2, input.maxTurns),
     ...(input.mode ? { mode: input.mode } : {}),
   });
 
@@ -2521,6 +3560,8 @@ async function runTask4Episode(
     task: input.row.task,
     sessionKey: input.sessionKey,
     row: input.row,
+    ...(input.task4MemoryReplay ? { task4MemoryReplay: input.task4MemoryReplay } : {}),
+    ...(input.task4ReadContext ? { task4ReadContext: input.task4ReadContext } : {}),
     primary: {
       prompt: selectionPrompt,
       assistantText: selectionResponse.assistantText,
@@ -2529,22 +3570,38 @@ async function runTask4Episode(
     },
   };
 
-  const selectionAttempt = tryParseTask4Selection(selectionResponse);
+  let selectionAttempt = tryParseTask4Selection(selectionResponse);
   if (!selectionAttempt.ok) {
     trace.primaryParseError = selectionAttempt.error;
-    trace.failure = `Task4 selection turn failed: ${selectionAttempt.error}`;
-    throw new Error(trace.failure);
+    logProgress(0, 0, input.row.benchmark_id, "selection-finalize");
+    const selectionFinalizerPrompt = buildTask4SelectionFinalizerPrompt(input.row);
+    const selectionFinalizerResponse = await runAgentTurn(gateway, {
+      sessionKey: input.sessionKey,
+      channelKey: "test",
+      projectKey: input.projectKey,
+      message: selectionFinalizerPrompt,
+      maxTurns: 1,
+      ...(input.mode ? { mode: input.mode } : {}),
+    });
+    trace.selectionFinalizer = {
+      prompt: selectionFinalizerPrompt,
+      assistantText: selectionFinalizerResponse.assistantText,
+      thinkingText: selectionFinalizerResponse.thinkingText,
+      events: selectionFinalizerResponse.events,
+    };
+    selectionAttempt = tryParseTask4Selection(selectionFinalizerResponse);
+    if (!selectionAttempt.ok) {
+      trace.selectionFinalizerParseError = selectionAttempt.error;
+      trace.failure = [
+        `Task4 selection turn failed: ${trace.primaryParseError}`,
+        `Task4 selection finalizer failed: ${selectionAttempt.error}`,
+      ].join(" || ");
+      throw new Error(trace.failure);
+    }
   }
 
   const answerPrompt = buildTask4AnswerPrompt(input.row, selectionAttempt.value);
-  const answerResponse = await runAgentTurn(gateway, {
-    sessionKey: input.sessionKey,
-    channelKey: "test",
-    projectKey: input.projectKey,
-    message: answerPrompt,
-    maxTurns: 1,
-    ...(input.mode ? { mode: input.mode } : {}),
-  });
+  const answerResponse = await runTask4DirectAnswerTurn(input.runtime, answerPrompt);
   trace.intermediate = {
     prompt: answerPrompt,
     assistantText: answerResponse.assistantText,
@@ -2561,14 +3618,7 @@ async function runTask4Episode(
 
   logProgress(0, 0, input.row.benchmark_id, "finalize");
   const finalizerPrompt = buildTask4GroundingFinalizerPrompt(input.row, selectionAttempt.value);
-  const finalizerResponse = await runAgentTurn(gateway, {
-    sessionKey: input.sessionKey,
-    channelKey: "test",
-    projectKey: input.projectKey,
-    message: finalizerPrompt,
-    maxTurns: 1,
-    ...(input.mode ? { mode: input.mode } : {}),
-  });
+  const finalizerResponse = await runTask4DirectAnswerTurn(input.runtime, finalizerPrompt);
   trace.finalizer = {
     prompt: finalizerPrompt,
     assistantText: finalizerResponse.assistantText,
@@ -2880,7 +3930,7 @@ function compactTask1TurnText(text: string, role: string): string {
   return `${head} [... omitted ${normalized.length - head.length - tail.length} chars ...] ${tail}`;
 }
 
-function buildTask4SelectionPrompt(row: AlpsBenchRow): string {
+function buildTask4SelectionPrompt(row: AlpsBenchRow, readContext?: Task4ReadContextTrace): string {
   const ability = String((row as AlpsBenchRow & { ability?: string }).ability ?? "unknown");
   return [
     `You are solving AlpsBench Task 4 (${ability}) using the full PilotDeck agent runtime.`,
@@ -2911,8 +3961,43 @@ function buildTask4SelectionPrompt(row: AlpsBenchRow): string {
     `session_id: ${row.session_id ?? ""}`,
     `stratum: ${row.stratum ?? ""}`,
     "",
-    "input:",
-    JSON.stringify(row.input, null, 2),
+    "Programmatic structured memory context:",
+    readContext?.promptContext || "No structured memory result was available.",
+    "",
+    process.env.PILOTDECK_ALPS_LIFECYCLE === "1"
+      ? "The dialogue history has already been written to the memory system. Use the structured memory context above, any injected memory context, and the current query below."
+      : "input:",
+    JSON.stringify(
+      process.env.PILOTDECK_ALPS_LIFECYCLE === "1"
+        ? task4CurrentQueryInput(row.input)
+        : row.input,
+      null,
+      2,
+    ),
+  ].join("\n");
+}
+
+function task4CurrentQueryInput(input: JsonObject): JsonObject {
+  const modelInput = input.model_input;
+  const nestedQuery = modelInput && typeof modelInput === "object" && !Array.isArray(modelInput)
+    ? String((modelInput as Record<string, unknown>).query ?? "").trim()
+    : "";
+  const query = String(input.query ?? nestedQuery).trim();
+  return { query };
+}
+
+function buildTask4SelectionFinalizerPrompt(row: AlpsBenchRow): string {
+  return [
+    "Finalize Stage 1 of the current Task 4 memory-grounding request.",
+    "The memory retrieval step has already run in this session.",
+    "Use the retrieved memory context already available. Do not call any tools and do not answer the user yet.",
+    "Return ONLY a JSON object with exactly these keys: selected_memory_fact, selection_reason.",
+    "selected_memory_fact must be one concise canonical user memory supported by the retrieved context.",
+    "Do not use task metadata, the current query alone, or an inferred language preference as memory.",
+    "If several memories are available, select the one that most directly changes or personalizes the answer.",
+    "Do not use markdown.",
+    "",
+    `benchmark_id: ${row.benchmark_id}`,
   ].join("\n");
 }
 
@@ -2930,6 +4015,8 @@ function buildTask4AnswerPrompt(row: AlpsBenchRow, selection: Task4Selection): s
     "",
     `selected_memory_fact: ${selection.selected_memory_fact}`,
     `selection_reason: ${selection.selection_reason}`,
+    "",
+    `current_query: ${JSON.stringify(task4CurrentQueryInput(row.input).query ?? "")}`,
     "",
     `benchmark_id: ${row.benchmark_id}`,
   ].join("\n");
@@ -3047,6 +4134,8 @@ function buildTask4GroundingFinalizerPrompt(row: AlpsBenchRow, selection: Task4S
     "",
     `selected_memory_fact: ${selection.selected_memory_fact}`,
     `selection_reason: ${selection.selection_reason}`,
+    "",
+    `current_query: ${JSON.stringify(task4CurrentQueryInput(row.input).query ?? "")}`,
     "",
     `benchmark_id: ${row.benchmark_id}`,
   ].join("\n");
@@ -3226,6 +4315,7 @@ function task1MemoryLayerForFields(input: {
   if (
     dimension === "identity" ||
     dimension === "relationship" ||
+    dimension === "possession" ||
     label.startsWith("Personal_Background/") ||
     label.startsWith("Social_Relationships/")
   ) {
@@ -3248,6 +4338,9 @@ function task1MemoryLayerForFields(input: {
     dimension === "curiosity" ||
     dimension === "habit" ||
     dimension === "opinion" ||
+    dimension === "personal_event" ||
+    dimension === "health_context" ||
+    dimension === "project_context" ||
     /story|creative|worldbuilding|autoimmune|travel|trip|itinerary|novel|game|narrative|project|goal|interested|curious/u.test(text)
   ) {
     return "working_context";
@@ -4071,7 +5164,8 @@ function shouldDropTask1Record(record: Record<string, unknown>): boolean {
 }
 
 function dedupeTask1Items(items: Record<string, unknown>[]): Record<string, unknown>[] {
-  const seen = new Set<string>();
+  const semanticClustering = useTask1AdaptiveClusterSelection();
+  const exact = new Set<string>();
   const result: Record<string, unknown>[] = [];
   for (const item of items) {
     const key = [
@@ -4079,13 +5173,65 @@ function dedupeTask1Items(items: Record<string, unknown>[]): Record<string, unkn
       String(item.label ?? "").toLowerCase(),
       String(item.value ?? "").toLowerCase(),
     ].join("||");
-    if (seen.has(key)) {
+    if (exact.has(key)) continue;
+    exact.add(key);
+    if (!semanticClustering) {
+      result.push(item);
       continue;
     }
-    seen.add(key);
-    result.push(item);
+
+    const duplicateIndex = result.findIndex((existing) => task1ItemsAreSemanticDuplicates(existing, item));
+    if (duplicateIndex < 0) {
+      result.push(item);
+      continue;
+    }
+    if (task1RepresentativeQuality(item) > task1RepresentativeQuality(result[duplicateIndex]!)) {
+      result[duplicateIndex] = item;
+    }
   }
   return result;
+}
+
+function task1ItemsAreSemanticDuplicates(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  const leftDimension = String(left.dimension ?? "").toLowerCase();
+  const rightDimension = String(right.dimension ?? "").toLowerCase();
+  if (leftDimension && rightDimension && leftDimension !== rightDimension) return false;
+
+  const leftTokens = task1SemanticTokens(String(left.value ?? ""));
+  const rightTokens = task1SemanticTokens(String(right.value ?? ""));
+  if (leftTokens.size === 0 || rightTokens.size === 0) return false;
+  const intersection = [...leftTokens].filter((token) => rightTokens.has(token)).length;
+  const union = new Set([...leftTokens, ...rightTokens]).size;
+  const jaccard = union > 0 ? intersection / union : 0;
+  const containment = intersection / Math.min(leftTokens.size, rightTokens.size);
+  if (jaccard >= 0.58 || containment >= 0.78) return true;
+
+  const leftEvidence = normalizeTextForHeuristic(left.evidence);
+  const rightEvidence = normalizeTextForHeuristic(right.evidence);
+  return leftEvidence.length >= 12 && leftEvidence === rightEvidence && containment >= 0.52;
+}
+
+function task1SemanticTokens(value: string): Set<string> {
+  const stopwords = new Set([
+    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "that", "this",
+    "user", "users", "their", "his", "her", "is", "are", "was", "were", "be", "has", "have",
+    "wants", "want", "prefers", "prefer", "likes", "like",
+  ]);
+  return new Set(
+    value
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}_]+/u)
+      .map((token) => token.trim())
+      .filter((token) => token.length >= 3 && !stopwords.has(token)),
+  );
+}
+
+function task1RepresentativeQuality(item: Record<string, unknown>): number {
+  const value = String(item.value ?? "").trim();
+  const evidence = normalizeTextForHeuristic(item.evidence);
+  const confidence = Number(item.confidence ?? item.score ?? 0) || 0;
+  const completeProposition = /\b(user|they|he|she|i)\b/iu.test(value) && value.split(/\s+/u).length >= 4;
+  return confidence + (evidence.length >= 8 ? 0.3 : 0) + (completeProposition ? 0.2 : 0);
 }
 
 function splitTask1CompositeItems(items: Record<string, unknown>[]): Record<string, unknown>[] {
@@ -4140,16 +5286,17 @@ function normalizeTask1SplitPart(
 }
 
 function pruneTask1Items(items: Record<string, unknown>[]): Record<string, unknown>[] {
+  const adaptive = useTask1AdaptiveClusterSelection();
   return selectCoverageFirstItems(items, {
     maxItems: task1MaxOutputItems(items),
     scoreItem: task1PriorityScore,
     canSelect: canSelectTask1Item,
     beamWidth: 96,
-    prioritySlack: 4.0,
-    minCoverageGain: 0.15,
-    priorityWeight: 0.55,
-    coverageWeight: 0.95,
-    overlapPenalty: 0.75,
+    prioritySlack: adaptive ? 8.0 : 4.0,
+    minCoverageGain: adaptive ? 0.05 : 0.15,
+    priorityWeight: adaptive ? 0.28 : 0.55,
+    coverageWeight: adaptive ? 1.2 : 0.95,
+    overlapPenalty: adaptive ? 1.0 : 0.75,
   });
 }
 
@@ -4176,8 +5323,28 @@ function canSelectTask1Item(item: Record<string, unknown>, selected: Record<stri
 }
 
 function task1MaxOutputItems(items: Record<string, unknown>[]): number {
-  void items;
-  return 4;
+  const configured = Number(process.env.PILOTDECK_TASK1_MAX_ITEMS ?? "");
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.max(1, Math.floor(configured));
+  }
+
+  if (process.env.PILOTDECK_TASK1_SELECTION_POLICY === "verified_clusters") return items.length;
+  if (!useTask1AdaptiveClusterSelection()) return 4;
+  if (items.length <= 4) return items.length;
+  const evidenceGroups = new Set(
+    items
+      .map((item) => normalizeTextForHeuristic(item.evidence))
+      .filter((value) => value.length >= 8),
+  ).size;
+  const dimensionGroups = new Set(
+    items.map((item) => String(item.dimension ?? item.memory_layer ?? "unknown").toLowerCase()),
+  ).size;
+  const independentGroups = Math.max(dimensionGroups, Math.min(items.length, evidenceGroups));
+  return Math.min(7, Math.max(4, Math.ceil(Math.sqrt(independentGroups)) + 1));
+}
+
+function useTask1AdaptiveClusterSelection(): boolean {
+  return process.env.PILOTDECK_TASK1_SELECTION_POLICY === "adaptive_cluster";
 }
 
 function task1PriorityScore(item: Record<string, unknown>): number {
@@ -4229,6 +5396,10 @@ function task1PriorityScore(item: Record<string, unknown>): number {
   else if (dimension === "need") base += 0.3;
   else if (dimension === "task_topic") base -= 0.5;
 
+  if (dimension === "identity" && isEpisodicIdentityCandidate(item)) {
+    base -= 2.8;
+  }
+
   if (item.should_promote === false) base -= 2.0;
 
   const tokenCount = value.trim().split(/\s+/u).filter(Boolean).length;
@@ -4238,6 +5409,15 @@ function task1PriorityScore(item: Record<string, unknown>): number {
   else if (value.length > 320) base -= 0.5;
 
   return base;
+}
+
+function isEpisodicIdentityCandidate(item: Record<string, unknown>): boolean {
+  const value = String(item.value ?? "").toLowerCase();
+  const condition = String(item.condition ?? "").toLowerCase();
+  const text = `${condition} ${value}`;
+  const stableProfileCue = /\b(lives?|resides?|resident|born|nationality|citizen|works? as|occupation|profession|student|studies|degree|speaks?|diagnosed|chronic|family|mother|father|sibling|spouse|friend|has (?:a|an|the) (?:pet|child|degree|job|condition))\b/u;
+  const episodicCue = /\b(today|tonight|yesterday|tomorrow|currently|recently|after|before|called|met|went|came|worked|ordered|took|applied|visited|received|fell asleep|woke|asked|told|plans? to|is going to)\b/u;
+  return episodicCue.test(text) && !stableProfileCue.test(text);
 }
 
 function task1MemoryBucket(item: Record<string, unknown>): string | null {

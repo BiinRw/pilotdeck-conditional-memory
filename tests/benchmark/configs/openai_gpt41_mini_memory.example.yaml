@@ -1,0 +1,41 @@
+schemaVersion: 1
+agent:
+  model: openai/gpt-4.1-mini
+model:
+  providers:
+    openai:
+      protocol: openai
+      url: https://api.gptsapi.net/v1
+      apiKey: ${OPENAI_API_KEY}
+      headers: {}
+      timeoutMs: 120000
+      extraBody: {}
+      models:
+        gpt-5-mini:
+          capabilities:
+            supportsToolUse: true
+            supportsStreaming: true
+            supportsParallelToolCalls: true
+            supportsThinking: false
+            supportsJsonSchema: true
+            supportsSystemPrompt: true
+            supportsPromptCache: false
+            maxContextTokens: 400000
+            maxOutputTokens: 32768
+        gpt-4.1-mini:
+          capabilities:
+            supportsToolUse: true
+            supportsStreaming: true
+            supportsParallelToolCalls: true
+            supportsThinking: false
+            supportsJsonSchema: true
+            supportsSystemPrompt: true
+            supportsPromptCache: false
+            maxContextTokens: 128000
+            maxOutputTokens: 16384
+memory:
+  enabled: true
+  provider: edgeclaw
+  model: openai/gpt-4.1-mini
+  captureStrategy: full_session
+  includeAssistant: true

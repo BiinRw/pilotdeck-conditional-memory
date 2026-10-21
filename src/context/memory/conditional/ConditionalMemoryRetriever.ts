@@ -23,7 +23,7 @@ export function retrieveConditionalMemories(input: ConditionalMemoryRetrieverInp
   const normalizedQuery = normalizeText(input.query);
 
   return input.states
-    .filter(shouldRetrieveState)
+    .filter((state) => shouldRetrieveState(state, queryCondition))
     .map((state) => scoreState(state, queryCondition, querySignature, normalizedQuery))
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score || b.state.strength - a.state.strength)
@@ -98,7 +98,11 @@ function scoreState(
   };
 }
 
-function shouldRetrieveState(state: ConditionalMemoryState): boolean {
+function shouldRetrieveState(state: ConditionalMemoryState, queryCondition: MemoryCondition): boolean {
+  if (state.status === "session_exception") {
+    const requiredScope = state.condition.custom?.temporal_scope;
+    if (requiredScope && queryCondition.custom?.temporal_scope !== requiredScope) return false;
+  }
   return state.status === "active" || state.status === "session_exception" || state.status === "pending";
 }
 

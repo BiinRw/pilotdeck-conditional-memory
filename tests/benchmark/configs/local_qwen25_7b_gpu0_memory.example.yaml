@@ -1,0 +1,45 @@
+schemaVersion: 1
+agent:
+  model: local-qwen-gpu0/Qwen/Qwen2.5-7B-Instruct
+  params: {}
+model:
+  providers:
+    local-qwen-gpu0:
+      protocol: openai
+      url: http://127.0.0.1:8001/v1
+      apiKey: ${LOCAL_MODEL_API_KEY}
+      timeoutMs: 180000
+      models:
+        Qwen/Qwen2.5-7B-Instruct:
+          capabilities:
+            supportsToolUse: false
+            supportsStreaming: true
+            supportsParallelToolCalls: false
+            supportsThinking: false
+            supportsJsonSchema: false
+            supportsSystemPrompt: true
+            supportsPromptCache: false
+            maxContextTokens: 32768
+            maxOutputTokens: 4096
+      headers: {}
+memory:
+  enabled: true
+  provider: edgeclaw
+  model: local-qwen-gpu0/Qwen/Qwen2.5-7B-Instruct
+  captureStrategy: full_session
+  includeAssistant: true
+  maxMessageChars: 6000
+  heartbeatBatchSize: 30
+router:
+  scenarios:
+    default: local-qwen-gpu0/Qwen/Qwen2.5-7B-Instruct
+  fallback:
+    default:
+      - local-qwen-gpu0/Qwen/Qwen2.5-7B-Instruct
+  zeroUsageRetry:
+    enabled: true
+    maxAttempts: 2
+  autoOrchestrate:
+    enabled: false
+  stats:
+    enabled: false

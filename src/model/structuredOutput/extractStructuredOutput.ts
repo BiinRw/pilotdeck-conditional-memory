@@ -59,6 +59,14 @@ export function extractStructuredOutput(
     return { ok: true, value };
   }
 
+  const parsedPayload = extractOpenAIParsedPayload(response.raw);
+  if (parsedPayload.found) {
+    if (options.validate && !options.validate(parsedPayload.value)) {
+      return { ok: false, reason: "schema_mismatch" };
+    }
+    return { ok: true, value: parsedPayload.value };
+  }
+
   // OpenAI path: assistant emits a single text block whose body is JSON.
   const textBlocks = response.content.filter((block) => block.type === "text");
   if (textBlocks.length === 0) {
@@ -83,4 +91,27 @@ export function extractStructuredOutput(
     return { ok: false, reason: "schema_mismatch" };
   }
   return { ok: true, value: parsed };
+}
+
+function extractOpenAIParsedPayload(raw: unknown): { found: true; value: unknown } | { found: false } {
+  const response = asRecord(raw);
+  const choices = Array.isArray(response.choices) ? response.choices : [];
+  const firstChoice = asRecord(choices[0]);
+  const message = asRecord(firstChoice.message);
+  if ("parsed" in message && message.parsed !== undefined && message.parsed !== null) {
+    return { found: true, value: message.parsed };
+  }
+  if ("content" in message && typeof message.content === "object" && message.content !== null) {
+    const content = asRecord(message.content);
+    if ("parsed" in content && content.parsed !== undefined && content.parsed !== null) {
+      return { found: true, value: content.parsed };
+    }
+  }
+  return { found: false };
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
 }

@@ -1,4 +1,6 @@
 import { useTranslation } from 'react-i18next';
+import { useState } from 'react';
+import ECSMemPanel from '../../../memory/ECSMemPanel';
 import type { Project } from '../../../../types/app';
 import { AUTH_TOKEN_STORAGE_KEY } from '../../../auth/constants';
 import { useTheme } from '../../../../contexts/ThemeContext';
@@ -49,6 +51,7 @@ function buildMemoryDashboardUrl(project: Project, locale: 'zh' | 'en', theme: '
 }
 
 export default function MemoryPanel({ selectedProject }: MemoryPanelProps) {
+  const [view, setView] = useState<'ecsmem' | 'legacy'>('ecsmem');
   const { i18n } = useTranslation();
   const { isDarkMode } = useTheme();
   const memoryLocale = normalizeMemoryLocale(i18n.language);
@@ -77,13 +80,19 @@ export default function MemoryPanel({ selectedProject }: MemoryPanelProps) {
   // — avoids the dark-mode "two-tone" line + legacy overlap that showed up
   // when Memory was previously paired with chat in a split pane.
   return (
-    <div className="h-full w-full bg-white dark:bg-neutral-950">
-      <iframe
+    <div className="flex h-full w-full flex-col bg-white dark:bg-neutral-950">
+      <div className="flex gap-4 border-b px-4 py-2 text-sm">
+        <button className={view === 'ecsmem' ? 'font-semibold text-emerald-700' : ''} onClick={() => setView('ecsmem')}>ECSMem</button>
+        <button className={view === 'legacy' ? 'font-semibold text-emerald-700' : ''} onClick={() => setView('legacy')}>原有文件记忆</button>
+      </div>
+      <div className="min-h-0 flex-1">
+      {view === 'ecsmem' ? <ECSMemPanel key={selectedProject.fullPath || selectedProject.path} projectPath={selectedProject.fullPath || selectedProject.path || ''}/> : <iframe
         key={`${selectedProject.fullPath || selectedProject.path || 'memory'}:${memoryLocale}:${memoryTheme}`}
         title={text.title}
         src={dashboardUrl}
         className="block h-full w-full border-0 bg-white dark:bg-neutral-950"
-      />
+      />}
+      </div>
     </div>
   );
 }
