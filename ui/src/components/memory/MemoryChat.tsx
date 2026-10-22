@@ -4,7 +4,9 @@ import './chat.css';
 
 type Turn = { request: string; user_text: string; answer?: string; status: string; trace: {
   error?: string; factsWritten?: number; protectedStates?: number; plan?: { operation: string };
-  context?: string; retrieved?: { key: string; value: string }[]; answerMs?: number; extractMs?: number;
+  context?: string; retrieved?: { key: string; value: string; origins?: { collection: string; name?: string; shared: boolean }[] }[];
+  sharedConflicts?: { key: string; candidates: { value: string; origin: { name?: string; collection: string } }[] }[];
+  answerMs?: number; extractMs?: number;
 } };
 type Config = { ready: boolean; error?: string; answerModel?: string; extractorModel?: string; endpoint?: string; extractorEndpoint?: string };
 export default function MemoryChat({ id, api, onChanged }: {
@@ -16,12 +18,14 @@ export default function MemoryChat({ id, api, onChanged }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [sharing, setSharing] = useState(false);
+  const [savingSharing, setSavingSharing] = useState(false);
   const request = useRef<{ request: string; text: string }>();
   const running = busy || turns.some(t => t.status === 'running');
   useEffect(() => {
     let cancelled = false;
-    Promise.all([api('/chat/config'), api(`/chat/${id}/turns`)]).then(([c,t]) => {
-      if (!cancelled) { setConfig(c); setTurns(t); }
+    Promise.all([api('/chat/config'), api(`/chat/${id}/turns`), api(`/chat/${id}/sharing`)]).then(([c,t,s]) => {
+      if (!cancelled) { setConfig(c); setTurns(t); setSharing(s.enabled); }
     }).catch(e => { if (!cancelled) setError(String(e.message)); }).finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [id]);
@@ -45,8 +49,15 @@ export default function MemoryChat({ id, api, onChanged }: {
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   }
+  async function changeSharing(enabled: boolean) {
+    setSavingSharing(true); setError('');
+    try { const result = await api(`/chat/${id}/sharing`, { method: 'PATCH', body: JSON.stringify({ enabled }) }); setSharing(result.enabled); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setSavingSharing(false); }
+  }
   return <section className="em-chat">
     <div className="em-chat-model"><Bot size={16}/><span>回答：{config?.answerModel || '未配置'}<br/>抽取：{config?.extractorModel || '未配置'}</span><small>{config?.endpoint}<br/>{config?.extractorEndpoint !== config?.endpoint ? config?.extractorEndpoint : ''}</small></div>
+    <label className="em-chat-sharing"><input type="checkbox" checked={sharing} disabled={running || loading || savingSharing} onChange={e => void changeSharing(e.target.checked)}/>跨对话共享长期记忆（同用户、同项目）</label>
     {!config?.ready && !loading && <p role="alert" className="em-error">{config?.error || '模型不可用'}</p>}
     {error && <p role="alert" className="em-error">{error}</p>}
     <div className="em-chat-messages" aria-live="polite">
@@ -60,6 +71,8 @@ export default function MemoryChat({ id, api, onChanged }: {
           {t.status === 'extraction_failed' && <button disabled={running} onClick={() => void send(t.request)}><RefreshCw size={13}/>重试记忆写入</button>}
         </div>
         {t.trace.plan && <details className="em-chat-trace"><summary>读取记录 · {t.trace.plan.operation} · {t.trace.retrieved?.length || 0} 条记忆</summary>
+          {(t.trace.retrieved || []).filter(r => r.origins?.some(o => o.shared)).map(r => <p key={r.key}>共享来源：{r.origins?.filter(o => o.shared).map(o => o.name || o.collection).join('、')} · {r.value}</p>)}
+          {!!t.trace.sharedConflicts?.length && <details><summary>跨对话分歧 · {t.trace.sharedConflicts.length} 项（未作为确定值注入）</summary><pre>{JSON.stringify(t.trace.sharedConflicts, null, 2)}</pre></details>}
           <small>回答 {((t.trace.answerMs || 0)/1000).toFixed(1)}s · 抽取 {((t.trace.extractMs || 0)/1000).toFixed(1)}s</small>
           <pre>{t.trace.context || '本轮未注入记忆'}</pre>
         </details>}
@@ -67,7 +80,7 @@ export default function MemoryChat({ id, api, onChanged }: {
     </div>
     <form className="em-chat-compose" onSubmit={e => { e.preventDefault(); if (text.trim() && !running) void send(); }}>
       <textarea aria-label="对话消息" placeholder="输入消息" value={text} onChange={e => setText(e.target.value)} maxLength={6000} rows={3} disabled={running || loading}/>
-      <button title="发送消息" aria-label="发送消息" disabled={!text.trim() || running || !config?.ready || loading}><Send size={18}/></button>
+      <button title="发送消息" aria-label="发送消息" disabled={!text.trim() || running || !config?.ready || loading || savingSharing}><Send size={18}/></button>
     </form>
   </section>;
 }

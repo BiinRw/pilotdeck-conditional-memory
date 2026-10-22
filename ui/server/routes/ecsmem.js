@@ -38,6 +38,11 @@ export function createECSMemRouter(service, model) {
   router.get('/chat/config', route(req => { scope(req); return chat.model.status; }));
   router.post('/chat', route(req => chat.create(...scope(req), req.body?.name)));
   router.get('/chat/:id/turns', route(req => chat.turns(...scope(req), req.params.id)));
+  router.get('/chat/:id/sharing', route(req => chat.sharing(...scope(req), req.params.id)));
+  router.patch('/chat/:id/sharing', route(req => {
+    if (typeof req.body?.enabled !== 'boolean') throw new MemoryInputError('共享设置必须为布尔值');
+    return chat.sharing(...scope(req), req.params.id, req.body.enabled);
+  }));
   router.post('/chat/:id/turns', route(req => chat.send(...scope(req), req.params.id, req.body)));
   router.post('/chat/:id/retry', route(req => chat.send(...scope(req), req.params.id, req.body, true)));
   return router;

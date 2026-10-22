@@ -106,3 +106,63 @@ test('only one writer runs per conversation', async t => {
   finally { release(); }
   assert.equal((await first).status, 'complete');
 });
+test('shared long-term reads require both opt-ins and preserve tenant and scope boundaries', async t => {
+  const { memory, chat, model, calls, id } = setup(t);
+  model.facts = [fact('June 11', 'My birthday is June 11.'),
+    { ...fact('local secret', 'local secret'), condition: { subject: 'user', attribute: 'note', scope: 'session' } },
+    { ...fact('task secret', 'task secret'), condition: { subject: 'user', attribute: 'note', scope: 'task_local' } }];
+  await send(chat, id, 'request-1', 'My birthday is June 11. local secret task secret');
+  const target = chat.create('owner', '/project', 'Target').id;
+  assert.equal(chat.sharing('owner', '/project', target).enabled, false);
+  chat.sharing('owner', '/project', target, true);
+  assert.equal(chat.readable('owner', '/project', target).rows.length, 0);
+  chat.sharing('owner', '/project', id, true);
+  const shared = chat.readable('owner', '/project', target);
+  assert.equal(shared.rows.length, 1);
+  assert.equal(shared.rows[0].origin.collection, id);
+  assert.deepEqual(shared.rows[0].state.history, []);
+  assert.deepEqual(shared.rows[0].state.exceptions, []);
+  model.facts = [];
+  const answer = await send(chat, target, 'request-2', "What is the user's birthday?");
+  assert.equal(answer.status, 'complete');
+  assert.equal(answer.trace.retrieved[0].origins[0].collection, id);
+  const call = calls.findLast(c => c.stage === 'answer');
+  assert.equal(call.messages.length, 1); // No source conversation transcript was passed.
+  assert.match(call.system, /June 11/);
+  assert.doesNotMatch(call.system, /local secret|task secret/);
+  assert.equal(memory.read('owner', '/project', target).states.length, 0); // No memory copy on read.
+  for (const [owner,project] of [['other','/project'], ['owner','/other']]) {
+    const other = chat.create(owner, project, 'Isolated').id;
+    chat.sharing(owner, project, other, true);
+    assert.equal(chat.readable(owner, project, other).rows.length, 0);
+  }
+  chat.sharing('owner', '/project', id, false);
+  assert.equal(chat.readable('owner', '/project', target).rows.length, 0);
+});
+test('shared reads deduplicate equal values and quarantine disagreements without overwriting source states', async t => {
+  const { memory, chat, model, id } = setup(t);
+  model.facts = [fact('June 11', 'My birthday is June 11.')];
+  await send(chat, id, 'request-1', 'My birthday is June 11.');
+  const second = chat.create('owner', '/project', 'Second').id;
+  await send(chat, second, 'request-2', 'My birthday is June 11.');
+  const target = chat.create('owner', '/project', 'Target').id;
+  for (const c of [id,second,target]) chat.sharing('owner','/project',c,true);
+  let read = chat.readable('owner','/project',target);
+  assert.equal(read.rows.length, 1);
+  assert.equal(read.rows[0].origins.length, 2);
+  const row = memory.read('owner','/project',second).states[0];
+  memory.update('owner','/project',second,row.id,{ revision:row.revision, condition:row.state.condition,
+    value:'June 12',status:'active',enabled:true,reason:'Different value' });
+  read = chat.readable('owner','/project',target);
+  assert.equal(read.rows.length, 0);
+  assert.equal(read.conflicts.length, 1);
+  model.facts=[];
+  const result = await send(chat,target,'request-3',"What is the user's birthday?");
+  assert.equal(result.trace.retrieved.length, 0);
+  assert.match(result.trace.context,/disagreements/);
+  assert.doesNotMatch(result.trace.context,/DERIVED_ANSWER|June 11|June 12/);
+  assert.equal(memory.read('owner','/project',id).states[0].state.value,'June 11');
+  memory.update('owner','/project',second,row.id,{ revision:row.revision+1, condition:row.state.condition,
+    value:'June 12',status:'active',enabled:false,reason:'Disable source' });
+  assert.equal(chat.readable('owner','/project',target).rows.length, 1);
+});

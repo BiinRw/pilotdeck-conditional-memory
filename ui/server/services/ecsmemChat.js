@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { MemoryInputError } from './ecsmemService.js';
 import { createECSMemModel, extractionPrompt } from './ecsmemModel.js';
 import { normalizeStructuredMemoryFact, validateStructuredMemoryFactsPayload,
-  buildStructuredMemoryStates, inferStructuredMemoryQueryPlan, retrieveStructuredMemoryStatesForQueryPlan,
+  buildStructuredMemoryStates, createStructuredStateKey, inferStructuredMemoryQueryPlan, retrieveStructuredMemoryStatesForQueryPlan,
   executeStructuredMemoryQueryPlan, renderStructuredQueryPlanContext, renderStructuredExecutionContext,
 } from '../../../src/context/memory/structuredFacts/index.ts';
 
@@ -15,6 +15,9 @@ export class ECSMemChat {
         trace TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL, lease INTEGER NOT NULL, UNIQUE(collection,request));
       CREATE UNIQUE INDEX IF NOT EXISTS live_busy ON live_turns(collection) WHERE status='running';
       CREATE TABLE IF NOT EXISTS live_facts(id TEXT PRIMARY KEY, collection TEXT NOT NULL REFERENCES live_chats(collection), body TEXT NOT NULL);`);
+    if (!this.db.prepare('PRAGMA table_info(live_chats)').all().some(c => c.name === 'share_long_term')) {
+      this.db.exec('ALTER TABLE live_chats ADD COLUMN share_long_term INTEGER NOT NULL DEFAULT 0');
+    }
   }
   assertChat(owner, project, id) {
     this.memory.collection(owner, project, id);
@@ -26,9 +29,50 @@ export class ECSMemChat {
       const id = randomUUID();
       this.db.prepare('INSERT INTO collections VALUES(?,?,?,?,?,?,?,?,?)').run(id, owner, project, name.trim(), 'Live', id,
         'ECSMem online conversation', id, new Date().toISOString());
-      this.db.prepare('INSERT INTO live_chats VALUES(?)').run(id);
+      this.db.prepare('INSERT INTO live_chats(collection) VALUES(?)').run(id);
       return { id };
     });
+  }
+  sharing(owner, project, id, enabled) {
+    this.assertChat(owner, project, id);
+    if (enabled !== undefined) {
+      if (typeof enabled !== 'boolean') throw new MemoryInputError('共享设置必须为布尔值');
+      this.db.prepare('UPDATE live_chats SET share_long_term=? WHERE collection=?').run(enabled ? 1 : 0, id);
+    }
+    return { enabled: Boolean(this.db.prepare('SELECT share_long_term FROM live_chats WHERE collection=?').get(id).share_long_term) };
+  }
+  readable(owner, project, id) {
+    const sharing = this.sharing(owner, project, id).enabled;
+    const local = this.memory.read(owner, project, id).states;
+    const candidates = local.filter(r => r.enabled && r.state.status !== 'pending')
+      .map(r => ({ ...r, origin: { collection: id, stateId: r.id, shared: false } }));
+    if (!sharing) return { sharing, rows: candidates, conflicts: [] };
+    const suppressed = new Set(local.filter(r => !r.enabled || r.state.status === 'pending').map(r => createStructuredStateKey(r.state.condition)));
+    const remote = this.db.prepare(`SELECT s.*,c.name FROM states s JOIN live_chats l ON l.collection=s.collection
+      JOIN collections c ON c.id=s.collection WHERE c.owner=? AND c.project=? AND c.id<>?
+      AND l.share_long_term=1 AND s.enabled=1 ORDER BY c.created,s.id`).all(owner, project, id);
+    for (const row of remote) {
+      const state = JSON.parse(row.body);
+      if (state.status !== 'active' || state.condition.scope !== 'long_term' || suppressed.has(createStructuredStateKey(state.condition))) continue;
+      // Cross-conversation reads expose current long-term values, never foreign local exceptions/history.
+      candidates.push({ id: row.id, state: { ...state, history: [], exceptions: [], previousValues: [], transitions: [], linkedFacts: [] },
+        origin: { collection: row.collection, stateId: row.id, name: row.name, shared: true } });
+    }
+    const groups = new Map();
+    for (const row of candidates) {
+      const key = createStructuredStateKey(row.state.condition);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+    const rows = [], conflicts = [];
+    for (const [key, group] of groups) {
+      if (!group.some(r => r.origin.shared)) { rows.push(...group); continue; }
+      const values = new Set(group.map(r => r.state.value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()));
+      if (values.size > 1 || group.some(r => r.state.status === 'conflicted')) {
+        conflicts.push({ key, condition: group[0].state.condition, candidates: group.map(r => ({ value: r.state.value, origin: r.origin })) });
+      } else rows.push({ ...group[0], origins: group.map(r => r.origin) });
+    }
+    return { sharing, rows, conflicts };
   }
   expire() {
     this.db.prepare("UPDATE live_turns SET status=CASE WHEN answer IS NULL THEN 'answer_failed' ELSE 'extraction_failed' END WHERE status='running' AND lease<?").run(Date.now());
@@ -61,7 +105,8 @@ export class ECSMemChat {
     let trace = JSON.parse(turn.trace);
     try {
       if (!turn.answer) {
-        const rows = this.memory.read(owner, project, id).states.filter(r => r.enabled && r.state.status !== 'pending');
+        const read = this.readable(owner, project, id);
+        const rows = read.rows;
         const states = rows.map(r => r.state.manualCorrection ? { ...r.state,
           history: [], previousValues: [], exceptions: [], transitions: [],
         } : r.state);
@@ -69,8 +114,12 @@ export class ECSMemChat {
         const retrieved = retrieveStructuredMemoryStatesForQueryPlan(states, plan, 12);
         // Manual corrections must not leak superseded values via stale model history.
         const execution = executeStructuredMemoryQueryPlan({ states, plan });
-        const context = [renderStructuredQueryPlanContext(plan, retrieved), renderStructuredExecutionContext(execution)].filter(Boolean).join('\n\n').slice(0, 16000);
-        trace = { ...trace, plan, retrieved: retrieved.map(r => ({ key: r.state.stateKey, value: r.state.value, score: r.score })), context,
+        const uncertainty = read.conflicts.length ? 'Cross-conversation memory disagreements: ' + JSON.stringify(read.conflicts.map(c => ({ condition: c.condition }))) + '\nThese fields have no agreed value. Ask for clarification if relevant; do not infer a value from older conversation claims.' : '';
+        const context = [uncertainty, renderStructuredQueryPlanContext(plan, retrieved), renderStructuredExecutionContext(execution)].filter(Boolean).join('\n\n').slice(0, 16000);
+        trace = { ...trace, sharingEnabled: read.sharing, sharedConflicts: read.conflicts, plan, retrieved: retrieved.map(r => {
+          const row = rows.find(x => x.state.stateKey === r.state.stateKey);
+          return { key: r.state.stateKey, value: r.state.value, score: r.score, origins: row?.origins || (row ? [row.origin] : []) };
+        }), context,
           memoryReadAt: new Date().toISOString(), answerModel: this.model.status.answerModel, extractorModel: this.model.status.extractorModel };
         const previous = this.db.prepare("SELECT user_text,answer FROM live_turns WHERE collection=? AND seq<? AND answer IS NOT NULL ORDER BY seq DESC LIMIT 4").all(id, turn.seq).reverse();
         const recent = previous.flatMap(t => [{ role: 'user', content: t.user_text.slice(0, 2000) }, { role: 'assistant', content: t.answer.slice(0, 2000) }]);
